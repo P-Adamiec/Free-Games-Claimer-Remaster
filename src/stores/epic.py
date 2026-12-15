@@ -17,10 +17,11 @@ from src.core.claimer import (BaseClaimer, CAPTCHA_ANSWER_JS, CHALLENGE_JS, OTP_
                               older_than, row_extra, text_finder, track_missing_base)
 from src.core.config import cfg
 from src.core.display import vnc_viewers
-from src.core.run_state import (CAPTCHA_ENDS, CAPTCHA_UNSOLVED, book, booking_until, ends_before_next_run, is_booked,
+from src.core.human_checks import CHECK_EXPIRED, CHECK_SOLVED, settle as settle_check
+from src.core.run_state import (CAPTCHA_ENDS, CAPTCHA_HELD, CAPTCHA_UNSOLVED, book, booking_until, ends_before_next_run, is_booked,
                                 lost_before_next_run, mark_answered, mark_unanswered, needs_you, next_run, unbook_title,
                                 utc_text, waits_for_nobody)
-from src.core.database import async_session, get_or_create
+from src.core.database import ClaimedGame, async_session, get_or_create
 from src.core.url_security import url_has_allowed_host
 from src.stores.epic_mobile import fetch_mobile_free_games
 
@@ -74,15 +75,23 @@ JSON.stringify((() => {
         if (t && t !== 'loading' && t !== 'get') return { text: t, flow: 'old_cta' };
     }
 
+    // A DLC without its base game: newer pages show a disabled button with no test id (live 11.12, Polish wording from a user's page).
+    for (const btn of allBtns) {
+        const t = (btn.textContent || '').trim().toLowerCase();
+        if (t.includes('requires base game') || t.includes('wymagana podstawowa wersja gry')) return { text: 'requires base game', flow: 'needs_base' };
+    }
+
     // Check for "In Library" / "Owned" status
     for (const btn of allBtns) {
         const t = (btn.textContent || '').trim().toLowerCase();
         if (t.includes('in library') || t.includes('owned')) return { text: t, flow: 'owned' };
     }
 
-    // Epic swaps the whole product page for this sentence when the game is blocked where you are.
+    // Epic swaps the whole product page for this sentence when the game is blocked where you are; newer pages drop the <h1> (PR #108).
     const heading = (document.querySelector('h1')?.textContent || '').toLowerCase();
-    if (heading.includes('unavailable in your platform or region')) return { text: '', flow: 'region' };
+    const bodyText = (document.body?.innerText || '').toLowerCase();
+    if (heading.includes('unavailable in your platform or region')
+        || bodyText.includes('unavailable in your platform or region')) return { text: '', flow: 'region' };
 
     return { text: '', flow: 'unknown' };
 })())
@@ -238,6 +247,46 @@ def title_from_slug(game_id: str) -> str:
     return re.sub(r" [0-9a-f]{6}$", "", (game_id or "").replace("-", " "), flags=re.I).title()
 
 
+# The close button of Epic's checkout overlay, found around its purchase frame, which a person uses to give up.
+CHECKOUT_CLOSE_FINDER = r"""() => {
+    const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const frame = [...document.querySelectorAll('iframe')].find(f => /\/purchase/.test(f.getAttribute('src') || '') && vis(f));
+    for (let box = frame && frame.parentElement; box && box !== document.body; box = box.parentElement) {
+        const close = [...box.querySelectorAll('button, [role="button"]')].find(b => vis(b) &&
+            /close/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + String(b.className || '')));
+        if (close) return close;
+    }
+    return null;
+}"""
+
+# A game whose last try ended on a checkout puzzle within this many days (one giveaway week) is asked about and tried last.
+PUZZLE_DAYS = 7
+
+
+def note_puzzle(row, now: datetime | None = None) -> None:
+    """Note in a row's extra JSON that a checkout puzzle stopped this game."""
+    extra = row_extra(row)
+    extra["puzzle_at"] = (now or datetime.now(timezone.utc)).isoformat()
+    row.extra = json.dumps(extra)
+
+
+def puzzle_lately(row, now: datetime | None = None) -> bool:
+    """True when this game's last try ended on a checkout puzzle, less than PUZZLE_DAYS ago."""
+    return row is not None and not older_than(row_extra(row).get("puzzle_at"), PUZZLE_DAYS, now)
+
+
+def tried_last(todo: list, puzzled: set) -> list:
+    """The same (url, from_list) pairs, those whose game met a puzzle in its last try moved to the end, in order."""
+    return sorted(todo, key=lambda pair: pair[0].rstrip("/").split("/")[-1] in puzzled)
+
+
+def named_with_platform(name: str, label: str | None) -> str:
+    """`A Tiny Sticker Tale Ios` with label iOS -> `A Tiny Sticker Tale (iOS)`, the way the summary names mobile games."""
+    if label and name.lower().endswith(" " + label.lower()):
+        return f"{name[:-len(label) - 1]} ({label})"
+    return f"{name} ({label})" if label else name
+
+
 class EpicGamesClaimer(BaseClaimer):
     store_name = "epic"
 
@@ -252,11 +301,15 @@ class EpicGamesClaimer(BaseClaimer):
         self._checkout_puzzles: set[str] = set()
         # Puzzles that went to you over VNC and vanished with no answer, per game: solved or expired, the order decides.
         self._checkout_handed: dict[str, int] = {}
+        # Games whose last puzzle you solved: Epic's next one in the same order is yours too (8.12, one after Get, one after I accept).
+        self._checkout_solved: set[str] = set()
         # When each game's giveaway ends (by slug), and that of the game being claimed, for a puzzle on its last chance.
         self._game_ends: dict[str, datetime | None] = {}
         self._ends_now: datetime | None = None
         self._claiming_url = ""
         self._from_list = False
+        # A game still free was stopped by a checkout puzzle in an earlier run, so waiting has not helped: this run asks you.
+        self._puzzle_streak = False
         # A meeting in noVNC claims only the kept games; with you there every puzzle is yours at once.
         self._meeting = False
         self._with_you = False
@@ -295,7 +348,7 @@ class EpicGamesClaimer(BaseClaimer):
                 return
 
             if booked_items is not None:
-                held = 0
+                held, held_names = 0, []
                 for item in booked_items:
                     url = item["data"]
                     self._game_ends[url.rstrip("/").split("/")[-1]] = item["ends"]
@@ -304,10 +357,11 @@ class EpicGamesClaimer(BaseClaimer):
                     # A puzzle nobody answered at this meeting either: only a game kept on its last run is still opened.
                     if waits_for_nobody(self.store_name) and not item["last_chance"]:
                         held += 1
+                        held_names.append(item["title"])
                         self.notify_games.append({"title": item["title"], "url": url, "status": "failed:captcha"})
                         continue
                     await self._claim_game(url, from_list=item.get("from_list", False))
-                self._captcha_held(held, "game")
+                self._captcha_held(held, "game", held_names)
                 return
 
             # Step 2: Find which games are currently free
@@ -345,6 +399,10 @@ class EpicGamesClaimer(BaseClaimer):
                     continue
                 logger.info("🎮 [GamerPower] '%s' → Epic Games", game.get("title", "Unknown"))
                 todo.append((game["final_url"], False))
+            # A game whose last try met a puzzle goes last, so its puzzle cannot hold back the others (live 3.12 to 5.12).
+            puzzled = await self._puzzled_games([url for url, _ in todo])
+            self._puzzle_streak = bool(puzzled)
+            todo = tried_last(todo, puzzled)
             for url, from_list in todo:
                 await self._claim_game(url, from_list=from_list)
 
@@ -1224,6 +1282,46 @@ class EpicGamesClaimer(BaseClaimer):
                         title, utc_text(until))
         return True
 
+    def _row_user(self) -> str:
+        """Who this account's rows are saved under: EG_EMAIL when set, since a name read from the page can be missing."""
+        return account_key(cfg.eg_email, self.user)
+
+    async def _close_unsolved_puzzle(self, title: str) -> None:
+        """EG_CAPTCHA_CLOSE: give up on a puzzle as a person does, Escape and then the checkout's own close button."""
+        logger.debug("Closing the unsolved puzzle and the checkout for '%s' (EG_CAPTCHA_CLOSE).", title)
+        try:
+            await self._press_key("Escape", "Escape", 27)
+            await self.sleep(random.uniform(0.8, 1.6))
+            if await self._cdp_click_found(CHECKOUT_CLOSE_FINDER, "checkout close"):
+                await self.sleep(random.uniform(1.0, 2.0))
+            else:
+                logger.debug("The checkout of '%s' has no close button, or it stayed after the click; Escape only.", title)
+        except Exception as exc:
+            logger.debug("Could not close the checkout for '%s': %s", title, exc)
+        settle_check(self.store_name, closed=True)
+
+    def _asks_now(self) -> bool:
+        """EG_CAPTCHA_ASK, or a puzzle streak: a game still free was stopped by a puzzle before, so waiting has not helped."""
+        return cfg.eg_captcha_ask or self._puzzle_streak
+
+    async def _puzzled_games(self, urls: list) -> set:
+        """The slugs among these games, not yours yet, whose last try ended on a checkout puzzle."""
+        from sqlalchemy import select
+
+        slugs = [url.rstrip("/").split("/")[-1] for url in urls]
+        try:
+            async with async_session() as session:
+                rows = (await session.execute(select(ClaimedGame).where(
+                    ClaimedGame.store == self.store_name, ClaimedGame.user == self._row_user(),
+                    ClaimedGame.game_id.in_(slugs)))).scalars().all()
+        except Exception as exc:
+            logger.debug("Could not read which games met a puzzle before: %s", exc)
+            return set()
+        puzzled = {row.game_id for row in rows if puzzle_lately(row) and row.status not in RECHECKED}
+        if puzzled:
+            logger.debug("Tried last, after a checkout puzzle in their last try: %s", sorted(puzzled))
+        return puzzled
+
     async def _clear_checkout_challenge(self, title: str) -> bool:
         """Wait out a checkout check that passes by itself; a puzzle waits for the next run, or for you with EG_CAPTCHA_ASK."""
         if title in self._checkout_stuck:
@@ -1238,11 +1336,19 @@ class EpicGamesClaimer(BaseClaimer):
         last_chance = ends_before_next_run(self._ends_now)
         # On its last run a game gets a second ask, never a third: an expired puzzle reads as an answer (TODO 67).
         again = last_chance and self._checkout_handed.get(title, 0) < 2
-        ask = (title not in self._checkout_asked or again) and (cfg.eg_captcha_ask or not person or last_chance)
+        # You are there when you solved the last one with noVNC open, or opened noVNC after being asked (hCaptcha can fill an answer by itself, 8.12).
+        solved, came = title in self._checkout_solved and vnc_viewers() != set(), self._came_since_prompt()
+        here = solved or came
+        # A second puzzle in a row is asked about even without EG_CAPTCHA_ASK: waiting for the next run has not helped (5.12).
+        ask = (title not in self._checkout_asked or again or here) and (self._asks_now() or not person or last_chance)
         if person and self._meeting:
             # At a meeting you are there; the bot's own last try asks nobody.
             ask = self._with_you
         if person and ask:
+            if title in self._checkout_asked:
+                logger.debug("The next puzzle for '%s' is handed to you too: %s.", title,
+                             "you solved the last one" if solved else "you opened noVNC after the call" if came
+                             else "its giveaway ends before the next run")
             self._checkout_asked.add(title)
             self._seen_at_prompt = vnc_viewers() or set()
             if last_chance and not cfg.eg_captcha_ask and not waits_for_nobody(self.store_name):
@@ -1251,6 +1357,8 @@ class EpicGamesClaimer(BaseClaimer):
                 shown = ends.strftime("%Y-%m-%d") if (ends.hour, ends.minute) == (0, 0) else ends.strftime("%Y-%m-%d %H:%M UTC")
                 why = "before the next run" if next_run() else "and this single run does not wait"
                 logger.info("'%s' is free only until %s, %s, so you are asked to solve its captcha.", title, shown, why)
+            elif self._puzzle_streak and not cfg.eg_captcha_ask:
+                logger.info("A captcha stopped Epic's checkout in an earlier run too, so you are asked to solve the one for '%s'.", title)
         elif person:
             logger.debug("A puzzle in the checkout for '%s' is not handed to you (EG_CAPTCHA_ASK off, or asked once).", title)
         cleared = await self._wait_out_challenge(f"Epic ('{title}')", settle=12 if person else 180, store_key=self.store_name,
@@ -1261,15 +1369,29 @@ class EpicGamesClaimer(BaseClaimer):
             if person:
                 self._checkout_puzzles.add(title)
                 # A puzzle that was yours and stayed unsolved waits for you in noVNC.
-                if cfg.eg_captcha_ask or last_chance:
+                if self._asks_now() or last_chance:
                     self._book(title, self._claiming_url, self._ends_now, last_chance)
+                if cfg.eg_captcha_close:
+                    await self._close_unsolved_puzzle(title)
         elif person and ask and self._handed_over:
             # Solved or expired (after about two minutes) look alike here; a filled answer is a solve, else the order decides.
             lengths = await self._captcha_answer_lengths()
             logger.debug("The puzzle for '%s' is gone: %s.", title, captcha_answer_note(lengths))
-            if not answer_filled(lengths):
+            # Solved and expired look alike to the wait; the answer field tells them apart for the record.
+            settle_check(self.store_name, CHECK_SOLVED if answer_filled(lengths) else CHECK_EXPIRED)
+            if answer_filled(lengths):
+                self._checkout_solved.add(title)
+            else:
+                self._checkout_solved.discard(title)
                 self._checkout_handed[title] = self._checkout_handed.get(title, 0) + 1
         return cleared
+
+    def _came_since_prompt(self) -> bool:
+        """True when noVNC has a viewer that was not there when you were last asked, so you came for the puzzle."""
+        if self._seen_at_prompt is None:
+            return False
+        viewers = vnc_viewers()
+        return bool(viewers and viewers - self._seen_at_prompt)
 
     # Retry up to 2 times with exponential backoff if claiming fails
     @retry(stop=stop_after_attempt(2), wait=wait_exponential(min=3, max=15), reraise=True)
@@ -1282,12 +1404,15 @@ class EpicGamesClaimer(BaseClaimer):
 
         async with async_session() as session:
             obj, created = await get_or_create(
-                session, store=self.store_name, user=account_key(cfg.eg_email, self.user),
+                session, store=self.store_name, user=self._row_user(),
                 game_id=game_id, title=game_id, url=url, status="unknown",
             )
             extra = row_extra(obj)
             known = obj.status in RECHECKED
             owned_entry = {"title": obj.title or title_from_slug(game_id), "url": url, "status": "existed"}
+            # What the summary calls this game when it waits: a name read on an earlier visit, else one from the address.
+            waiting_name = named_with_platform(obj.title if obj.title and obj.title != game_id else title_from_slug(game_id),
+                                               self._platform_labels.get(url))
             if known and not older_than(extra.get("page_checked"), RECHECK_DAYS):
                 logger.debug("'%s' is %s, its page was read %s, not opened this run.",
                              game_id, obj.status, extra["page_checked"])
@@ -1304,19 +1429,19 @@ class EpicGamesClaimer(BaseClaimer):
                     if known and obj.status != "skipped:region":
                         self.notify_games.append(owned_entry)
                 # With EG_CAPTCHA_ASK the game is yours anyway, so it joins your noVNC meeting unopened.
-                elif not (cfg.eg_captcha_ask and self._book(title_from_slug(game_id), url, self._ends_now, False)):
+                elif not (self._asks_now() and self._book(title_from_slug(game_id), url, self._ends_now, False)):
                     logger.info("'%s' waits for the next run after a captcha in Epic's checkout.", title_from_slug(game_id))
-                    needs_you(self.store_name, 1, "game", why=CAPTCHA_UNSOLVED)
+                    needs_you(self.store_name, 1, "game", why=CAPTCHA_HELD, names=[waiting_name])
                 return
             # Each further checkout could draw another puzzle, so after one a game that needs a visit waits, unless this is its last run.
-            if self._checkout_puzzles and not cfg.eg_captcha_ask and not last_chance:
+            if self._checkout_puzzles and not self._asks_now() and not last_chance:
                 if known or obj.status in NOT_CLAIMABLE:
                     logger.debug("'%s' is %s, its check waits for the next run after a captcha.", game_id, obj.status)
                     if known and obj.status != "skipped:region":
                         self.notify_games.append(owned_entry)
                 else:
                     logger.info("'%s' waits for the next run after a captcha in Epic's checkout.", title_from_slug(game_id))
-                    needs_you(self.store_name, 1, "game", why=CAPTCHA_UNSOLVED)
+                    needs_you(self.store_name, 1, "game", why=CAPTCHA_HELD, names=[waiting_name])
                 return
             mark_page_checked(obj)
 
@@ -1334,7 +1459,7 @@ class EpicGamesClaimer(BaseClaimer):
                     logger.warning("Security check on '%s' not cleared, %s.", title,
                                    "and its giveaway ends before the next run" if lost else "trying again next run")
                     self.notify_games.append({"title": title, "url": url, "status": "failed"})
-                    needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED)
+                    needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED, names=[waiting_name])
                 await session.commit()
                 return
 
@@ -1346,6 +1471,12 @@ class EpicGamesClaimer(BaseClaimer):
             #   NEW (2025+): Direct "Add to library" / "Get" button on checkout overlay
             #   OLD: "purchase-cta-button" data-testid + payment iframe
             state = await self._page_state()
+            # A page can stay grey where its buy box goes (live 26.11, Firestone after 15 s); a person loads it once more.
+            if not state.get("text") and not is_region_locked(state):
+                logger.debug("No button on %s after waiting, opening the page once more.", game_id)
+                if await self._open_game_page(url, ask=False):
+                    await self._click_page_button_by_text("Continue", timeout=2, log="mature content gate")
+                    state = await self._page_state()
             btn_text = state.get("text", "")
             flow_type = state.get("flow", "unknown")
             logger.debug("Page state for %s: button=%r flow=%s", game_id, btn_text, flow_type)
@@ -1483,6 +1614,7 @@ class EpicGamesClaimer(BaseClaimer):
                     later = "it waits for you in noVNC" if is_booked(self.store_name, title) else "trying again next run"
                     logger.warning("A captcha in Epic's checkout stopped '%s', %s.", title, later)
                     obj.status = "failed"
+                    note_puzzle(obj)
                     await self.take_screenshot(f"epic_failed_{game_id}")
                 else:
                     logger.error("Could not claim '%s', trying again next run.", title)
@@ -1495,7 +1627,7 @@ class EpicGamesClaimer(BaseClaimer):
                 # A captcha left unsolved is the one part a person could do, so the summary says so.
                 elif waits_for_nobody(self.store_name) or title in self._checkout_puzzles:
                     lost = lost_before_next_run(self._ends_now)
-                    needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED)
+                    needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED, names=[title])
 
             await session.commit()
 

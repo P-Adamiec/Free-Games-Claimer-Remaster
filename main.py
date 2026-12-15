@@ -15,11 +15,14 @@ this file is the first thing that runs. Here is what it does:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -27,14 +30,14 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from src.core.browser_timezone import refresh as refresh_browser_timezone
-from src.core.config import cfg, settings_warnings
-from src.core.claimer import mask_account
+from src.core.config import cfg, hide_pattern, settings_warnings
+from src.core.claimer import chrome_version, mask_account
 from src.core.redact import RedactFilter, hide_settings
 from src.core.database import init_db
 from src.core.human_checks import week_summary
 from src.core.display import vnc_viewers
 from src.core.run_state import (booked, describe_wait, reset_run_state, set_next_run_source, unbook, utc_text,
-                                waiting_for_you)
+                                waiting_for_you, waiting_names)
 from src.core.selection import apply_run_selection
 from src.core.updates import notify_if_update_available
 from src.stores.aliexpress import claim_aliexpress
@@ -44,6 +47,7 @@ from src.stores.gamerpower import SIDE_STORE_KEYS, claim_side_stores, discover_g
 from src.stores.gog import claim_gog
 from src.stores.microsoft import claim_microsoft
 from src.stores.ms_rewards import claim_ms_rewards
+from src.stores.nintendo import claim_nintendo
 from src.stores.prime import claim_prime
 from src.stores.steam import claim_steam
 from src.stores.unity import claim_unity
@@ -64,8 +68,8 @@ class StorePrefixFilter(logging.Filter):
     def filter(self, record):
         if record.name.startswith("fgc."):
             store = record.name.split(".")[-1]
-            if store in ("epic", "steam", "gog", "prime", "microsoft", "msrewards", "aliexpress", "ubisoft", "fab", "unity", "legacygames"):
-                store_map = {"gog": "GOG", "epic": "Epic", "steam": "Steam", "prime": "Prime", "microsoft": "Microsoft", "msrewards": "Microsoft Rewards", "aliexpress": "AliExpress", "ubisoft": "Ubisoft", "fab": "Fab", "unity": "Unity", "legacygames": "Legacy Games"}
+            if store in ("epic", "steam", "gog", "prime", "microsoft", "msrewards", "aliexpress", "ubisoft", "fab", "unity", "nintendo", "legacygames"):
+                store_map = {"gog": "GOG", "epic": "Epic", "steam": "Steam", "prime": "Prime", "microsoft": "Microsoft", "msrewards": "Microsoft Rewards", "aliexpress": "AliExpress", "ubisoft": "Ubisoft", "fab": "Fab", "unity": "Unity", "nintendo": "Nintendo", "legacygames": "Legacy Games"}
                 prefix = escape(f"[{store_map[store]}]")
                 # Prepend to the message template
                 record.msg = f"{prefix} {record.msg}"
@@ -90,6 +94,34 @@ logging.basicConfig(
     handlers=[handler],
 )
 logger = logging.getLogger("fgc")
+
+# The masked log is also kept in data/logs, so a container recreated by an update keeps its history: 20 MB at most.
+LOG_FILE_BYTES = 5 * 1024 * 1024
+LOG_FILE_KEEP = 3
+
+
+class PlainFormatter(logging.Formatter):
+    """The log line with its rich markup taken out, for the file."""
+
+    def format(self, record):
+        text = super().format(record)
+        try:
+            from rich.text import Text
+            return Text.from_markup(text).plain
+        except Exception:
+            return text
+
+
+def log_file_handler(folder: Path) -> logging.Handler | None:
+    """The same masked log in folder/fgc.log, rotated; None when the folder cannot be written."""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        log_file = RotatingFileHandler(folder / "fgc.log", maxBytes=LOG_FILE_BYTES, backupCount=LOG_FILE_KEEP, encoding="utf-8")
+    except OSError:
+        return None
+    log_file.setFormatter(PlainFormatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    log_file.addFilter(RedactFilter())
+    return log_file
 
 # Libraries that would otherwise bury our own diagnostics: every CDP frame, every
 # HTTP handshake, every SQLite call. DEBUG=true is about the bot, DEBUG_LIBS about these.
@@ -134,6 +166,7 @@ ALL_CLAIMERS: dict[str, tuple[str, object]] = {
     "msrewards":  ("Microsoft Rewards", claim_ms_rewards),
     "ubisoft":    ("Ubisoft",      claim_ubisoft),
     "unity":      ("Unity",        claim_unity),
+    "nintendo":   ("Nintendo",     claim_nintendo),
     "aliexpress": ("AliExpress",   claim_aliexpress),
 }
 
@@ -193,6 +226,9 @@ _ALIASES: dict[str, str] = {
     "ubi":           "ubisoft",
     "unity":         "unity",
     "unity-assets":  "unity",
+    "nintendo":      "nintendo",
+    "my-nintendo":   "nintendo",
+    "mynintendo":    "nintendo",
     "aliexpress":    "aliexpress",
     "ae":            "aliexpress",
     "itchio":        "itchio",
@@ -403,14 +439,14 @@ async def warn_open_novnc() -> None:
     link = urlsplit(cfg.vnc_url)
     public, guarded = public_host(link.hostname or ""), bool(link.password)
     # A login in VNC_URL means a proxy asks for one before noVNC.
-    if cfg.vnc_password_set or guarded or not public:
-        logger.debug("noVNC password check: password set=%s, proxy login=%s, public address=%s.",
-                     cfg.vnc_password_set, guarded, public)
+    if cfg.vnc_password_set or guarded or cfg.vnc_external_auth or not public:
+        logger.debug("noVNC password check: password set=%s, proxy login=%s, external auth=%s, public address=%s.",
+                     cfg.vnc_password_set, guarded, cfg.vnc_external_auth, public)
         return
     logger.debug("noVNC has no password at a public address, sending the warning.")
     await notify("🔓 **noVNC has no password**\n\nYour noVNC address is public and `VNC_PASSWORD` is empty, so anyone who "
                  "finds it can use the browser signed in to your stores. Set `VNC_PASSWORD` in `.env` and restart the "
-                 "container (unless a reverse proxy in front asks for a login).\n"
+                 "container, or set `VNC_EXTERNAL_AUTH=true` when a reverse proxy in front asks for a login.\n"
                  f"🌐 {cfg.vnc_url}")
 
 
@@ -438,6 +474,61 @@ def kept_lines() -> list:
             for store, items in booked().items() if cfg.store_notify_enabled(store) for item in items]
 
 
+# NOTIFY_REPEATED_FAILS_HOURS: the same failure is told at most once in that many hours (#111); the log still has every run.
+TOLD_FAILS_FILE = "told_fails.json"
+# A failure that needs you (a captcha, a check that blocks the page, a sign-in) is told every time, whatever the setting.
+NEEDS_YOU_FAILS = ("captcha", "blocked", "challenge", "login")
+
+
+def told_fail_key(store: str, game: dict) -> str:
+    """One failure: the store, the game's title and address (two games can share either one) and the reason."""
+    return f"{store}|{game.get('title') or ''}|{game.get('url') or ''}|{game['status']}"
+
+
+def drop_told_fails(store: str, games: list, told: dict, now: datetime, window: timedelta) -> list:
+    """The entries to report, without a failure told within `window`; the ones told now are noted in `told`."""
+    out = []
+    for game in games:
+        status = game["status"].lower()
+        if "fail" not in status or any(word in status for word in NEEDS_YOU_FAILS):
+            out.append(game)
+            continue
+        key = told_fail_key(store, game)
+        try:
+            last = datetime.fromisoformat(told[key]) if key in told else None
+        except (TypeError, ValueError):
+            last = None
+        if last is not None and now - last < window:
+            continue
+        told[key] = now.isoformat()
+        out.append(game)
+    return out
+
+
+def load_told_fails(now: datetime, window: timedelta) -> dict:
+    """The failures told within `window`, older ones dropped; {} when the file is missing or broken."""
+    try:
+        told = json.loads((cfg._data_dir / TOLD_FAILS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    keep = {}
+    for key, when in (told.items() if isinstance(told, dict) else []):
+        try:
+            if now - datetime.fromisoformat(when) < window:
+                keep[key] = when
+        except (TypeError, ValueError):
+            continue
+    return keep
+
+
+def save_told_fails(told: dict) -> None:
+    """Keep the failures told, so the next runs can leave them out."""
+    try:
+        (cfg._data_dir / TOLD_FAILS_FILE).write_text(json.dumps(told, indent=1), encoding="utf-8")
+    except OSError as exc:
+        logger.debug("Could not save %s: %s", TOLD_FAILS_FILE, exc)
+
+
 def summary_games(result: dict) -> list:
     """A store's entries the summary shows, by the NOTIFY_* switches."""
     # Owned and skipped entries need NOTIFY_ALREADY_CLAIMED (off), failed ones NOTIFY_CLAIM_FAILS (on).
@@ -453,7 +544,24 @@ def summary_games(result: dict) -> list:
         and "skipped:missing_base" not in g["status"].lower()
         and (cfg.notify_download_only or "download" not in g["status"].lower())
     ]
+    pattern = hide_pattern(cfg.notify_hide_pattern)
+    if pattern:
+        shown = [g for g in relevant_games if not hidden_by_pattern(g, pattern)]
+        if len(shown) < len(relevant_games):
+            logger.debug("Summary: %d entr(ies) for %s hidden by NOTIFY_HIDE_PATTERN.", len(relevant_games) - len(shown), result.get("store"))
+        relevant_games = shown
     return relevant_games
+
+
+def entry_text(game: dict) -> str:
+    """An entry as "[title](url): status" from what the store gave, before the summary's formatting; NOTIFY_HIDE_PATTERN reads this."""
+    return f"[{game.get('title', 'Unknown')}]({game.get('url', '')}): {game.get('status', '?')}"
+
+
+def hidden_by_pattern(game: dict, pattern) -> bool:
+    """True when the entry matches the pattern; a captcha, check or sign-in that needs you is never hidden."""
+    status = str(game.get("status") or "").lower()
+    return not any(word in status for word in NEEDS_YOU_FAILS) and bool(pattern.search(entry_text(game)))
 
 
 def store_time_limit() -> int:
@@ -484,7 +592,7 @@ async def _meet(store: str, items: list, with_you: bool) -> None:
         return
     found = (res or {}).get("games") or []
     logger.debug("%s meeting returned: %s", name, [(g.get("title"), g.get("status")) for g in found])
-    games = summary_games({"games": found})
+    games = summary_games({"store": name, "games": found})
     if games and cfg.notify_summary and cfg.store_notify_enabled(store):
         from src.core.notifier import format_game_list
         how = "with you in noVNC" if with_you else "on its own last try"
@@ -535,6 +643,9 @@ async def run_claimers() -> None:
     """Run selected claimers sequentially (they each open their own browser)."""
     # Each run starts fresh: a store that was waiting for you hours ago gets another chance.
     reset_run_state()
+    # The browser can change with every image, and a change there is the first suspect when a store starts to ask more.
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("Version %s, browser %s.", __version__, await asyncio.to_thread(chrome_version) or "unknown")
     logger.debug("Next scheduled run: %s", _next_scheduled_run() or "none, this is the last one")
     selected = _selected_stores()
     claimers = _get_active_claimers(selected)
@@ -691,11 +802,20 @@ async def run_claimers() -> None:
     if cfg.notify_summary and (aggregated_results or waiting_for_you() or booked()):
         from src.core.notifier import format_game_list, markdown_safe
         msg_parts = []
+        now = datetime.now(timezone.utc)
+        window = timedelta(hours=cfg.notify_repeated_fails_hours)
+        told = load_told_fails(now, window) if cfg.notify_repeated_fails_hours > 0 else None
         for result in aggregated_results:
             # Skip stores whose notifications are silenced (NOTIFY_SKIP_STORES).
             if not cfg.store_notify_enabled(_store_key(result.get("store", ""))):
                 continue
             relevant_games = summary_games(result)
+            if told is not None:
+                kept = drop_told_fails(_store_key(result.get("store", "")), relevant_games, told, now, window)
+                if len(kept) < len(relevant_games):
+                    logger.debug("Summary: %d failure(s) for %s already told in the last %d hours left out (NOTIFY_REPEATED_FAILS_HOURS).",
+                                 len(relevant_games) - len(kept), result.get("store"), cfg.notify_repeated_fails_hours)
+                relevant_games = kept
             
             if not relevant_games:
                 logger.debug("Summary: nothing to report for %s (all %d entr(ies) filtered out)",
@@ -710,7 +830,9 @@ async def run_claimers() -> None:
         # Kept out of the per-store lists: the summary filter drops anything that says "skipped".
         stuck = {(name, why, item): n for (name, why, item), n in waiting_for_you().items() if cfg.store_notify_enabled(name)}
         if stuck:
-            lines = [f"**{_KEY_TO_DISPLAY.get(name, name.title())}**: {describe_wait(why, count, item)}"
+            names = waiting_names()
+            lines = [f"**{_KEY_TO_DISPLAY.get(name, name.title())}**: "
+                     f"{describe_wait(why, count, item, [markdown_safe(n) for n in names.get((name, why, item), [])])}"
                      for (name, why, item), count in sorted(stuck.items())]
             msg_parts.append("🙋 Needed you:\n" + "\n".join(lines))
 
@@ -723,6 +845,9 @@ async def run_claimers() -> None:
             if cfg.dryrun:
                 final_msg = "🛑 **DRY RUN SUMMARY: games remaining to be claimed**\n\n" + final_msg
             await notify(final_msg)
+        # Saved once the summary went out, so a failure is only "told" after it was sent.
+        if told is not None:
+            save_told_fails(told)
 
     # How often each store asked, so a store that asks too often shows up in any log you send.
     asked = week_summary()
@@ -760,6 +885,10 @@ async def run_claimers_scheduled() -> None:
 
 async def main() -> None:
     """Initialise DB and either run once or start the scheduler."""
+    # Attached here, not at import, so the tests never write to your data folder.
+    log_file = log_file_handler(cfg._data_dir / "logs")
+    if log_file:
+        logging.getLogger().addHandler(log_file)
     _print_banner()
     await notify_if_update_available(at_startup=True)
     _resolve_skip_stores()

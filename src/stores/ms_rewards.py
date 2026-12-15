@@ -1,4 +1,4 @@
-"""Microsoft Rewards, only when STORES names it and at your own risk: the dashboard tasks, the daily set, punch cards, the Keep earning searches, Bing searches up to the day's limit, streak protection and claiming the points.
+"""Microsoft Rewards, only when STORES names it and at your own risk: the dashboard tasks, the daily set, punch cards, the Keep earning searches, Bing searches up to the day's limit, streak protection, claiming the points and, with MS_REWARDS_APP, the Bing app's check-in and Read to Earn.
 Microsoft's terms do not count searches made by a bot and let it close the Rewards account, so it never runs by default."""
 
 from __future__ import annotations
@@ -10,16 +10,20 @@ import logging
 import math
 import random
 import re
+import secrets
 import socket
 import unicodedata
+import uuid
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
+import httpx
 from sqlalchemy import select
 
 from src.core.claimer import OTP_KEY_ATTEMPTS, account_key, mask_account, older_than, row_extra, text_finder
 from src.core.config import cfg
 from src.core.database import ClaimedGame, async_session, get_or_create
+from src.core.redact import forget, hide
 from src.core.url_security import url_has_allowed_host
 from src.stores.microsoft import LOGIN_HOSTS, MicrosoftClaimer
 
@@ -64,6 +68,23 @@ QUERIES = (
     "word of the day", "best time to visit iceland", "how to descale a kettle", "kids science experiments",
 )
 
+# The Bing phone app (MS_REWARDS_APP): its own sign-in gives a key the signed-in browser answers without asking.
+APP_CLIENT_ID = "0000000040170455"
+APP_SIGN_IN_HOST = "login.live.com"
+# Where a consent, a password or a "protect your account" check can stop the app's sign-in.
+APP_PROMPT_HOSTS = (*LOGIN_HOSTS, "account.live.com")
+APP_REDIRECT = f"https://{APP_SIGN_IN_HOST}/oauth20_desktop.srf"
+APP_SCOPE = "service::prod.rewardsplatform.microsoft.com::MBI_SSL"
+APP_AUTHORIZE = f"https://{APP_SIGN_IN_HOST}/oauth20_authorize.srf"
+APP_TOKEN = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+APP_API = "https://prod.rewardsplatform.microsoft.com/dapi/me"
+# One Android Bing app for every request, as MicrosoftRewardsPilot sends it (check-in and Read to Earn counted in 2026).
+APP_VERSION = "34.5.441112006"
+# Read to Earn pays 3 points an article up to its daily most; the loop also stops at the first article not counted.
+APP_MAX_READS = 12
+# Runs in a day that may fail on the app's sign-in or list before its tasks wait for tomorrow.
+APP_TRIES = 2
+
 # Next.js puts the data a page was drawn from into these script calls.
 FLIGHT_CHUNK = re.compile(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)')
 
@@ -93,6 +114,8 @@ EARN_PROGRESS_JS = """(() => { const s = document.querySelector('section#moreact
     return p ? p.innerText : ''; })()"""
 # textContent: Bing draws this section only once it is on screen, so innerText reads empty before that (live 5.11: 0 of 10 queries).
 SUGGESTIONS_JS = "JSON.stringify([...document.querySelectorAll('#brsv3 .b_suggestionText')].map(e => e.textContent.replace(/\\s+/g, ' ').trim()).filter(Boolean).slice(0, 10))"
+# The link of one Related search, by the text SUGGESTIONS_JS read; clicked it carries Bing's FORM=QSRE1, typed FORM=QBLH (TODO 71).
+RELATED_FINDER = "() => [...document.querySelectorAll('#brsv3 .b_suggestionText')].find(e => e.textContent.replace(/\\s+/g, ' ').trim() === __TEXT__)?.closest('a')"
 # A query never runs across a full stop, comma, colon or spaced dash: "dniach kierowcy" read like a bot.
 PHRASE_END = re.compile(r"[.,:;!?|]+(?=\s|$)|\s[-\u2013]\s")
 # The news on Bing's home page, in the account's own language.
@@ -153,7 +176,7 @@ def read_dashboard(html: str) -> dict:
     """What the dashboard was drawn from: balance, level, the day's search points, the daily set and the claim wording."""
     state = {"loaded": False, "balance": None, "level": 1, "per_search": DEFAULT_POINTS_PER_SEARCH,
              "search_points": DEFAULT_SEARCH_POINTS, "searched_today": False, "daily_set": [], "claim_text": "", "claim_entry": None,
-             "streaks": set(), "sections": [], "quests": [], "protection": None, "perks": []}
+             "streaks": set(), "sections": [], "quests": [], "protection": None, "perks": [], "app_checkin": None}
     limits = {}
     for row in flight_rows(html):
         for d in _dicts(row):
@@ -172,9 +195,13 @@ def read_dashboard(html: str) -> dict:
             elif kind == "streak" and _dict(model.get("streak")).get("partner"):
                 streak = model["streak"]
                 state["streaks"].add(str(streak["partner"]))
+                done_today = streak.get("isCurrentDayCompleted") is True or (
+                    _number(streak.get("activitiesCompleted")) >= max(1, _number(streak.get("activitiesTotal"), 1)))
                 if streak["partner"] == "bing":
-                    state["searched_today"] = streak.get("isCurrentDayCompleted") is True or (
-                        _number(streak.get("activitiesCompleted")) >= max(1, _number(streak.get("activitiesTotal"), 1)))
+                    state["searched_today"] = done_today
+                elif streak["partner"] == "bingapp":
+                    # The Bing app's check-in streak: None when the account has none.
+                    state["app_checkin"] = done_today
             elif kind == "dailyset" and model:
                 state["streaks"].add("dailyset")
                 items = model.get("dailySetItems") if isinstance(model.get("dailySetItems"), list) else []
@@ -398,6 +425,76 @@ def section_toggle(section_id: str) -> str:
     return f"() => document.querySelector({json.dumps(f'section[id={json.dumps(section_id)}] button[slot=trigger][aria-expanded=false]')})"
 
 
+def app_authorize_url(state: str) -> str:
+    """The Bing app's own sign-in page, which a signed-in browser answers with a code at once."""
+    return APP_AUTHORIZE + "?" + urlencode({"response_type": "code", "client_id": APP_CLIENT_ID, "redirect_uri": APP_REDIRECT,
+                                           "scope": APP_SCOPE, "state": state, "access_type": "offline_access"})
+
+
+def oauth_code(url: str, state: str) -> str | None:
+    """The code on the page the app's sign-in ends on: None while it has not ended there, "" when it ended without one."""
+    parts = urlsplit(url or "")
+    if not url_has_allowed_host(url or "", APP_SIGN_IN_HOST) or parts.path != urlsplit(APP_REDIRECT).path:
+        return None
+    query = parse_qs(parts.query)
+    return query.get("code", [""])[0] if query.get("state", [""])[0] == state else ""
+
+
+def page_locale(lang: str) -> tuple[str, str]:
+    """(country, language) from a page's lang such as "pl-PL"; the app's own answer corrects the country later."""
+    language, _, region = (lang or "en").lower().partition("-")
+    language = language if re.fullmatch(r"[a-z]{2,3}", language) else "en"
+    return (region if re.fullmatch(r"[a-z]{2}", region) else "us" if language == "en" else language), language
+
+
+def app_user_agent(chrome: str) -> str:
+    """The Android phone every app request comes from, key exchange included, in Chrome's reduced form."""
+    return f"Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome}.0.0.0 Mobile Safari/537.36"
+
+
+def app_headers(token: str, country: str, language: str, chrome: str) -> dict:
+    """The Android Bing app's headers, the same on every request, so all of them come from one phone."""
+    return {"Authorization": f"Bearer {token}", "Accept": "*/*", "User-Agent": app_user_agent(chrome),
+            "X-Rewards-AppId": f"SAAndroid/{APP_VERSION}", "X-Rewards-PartnerId": "startapp", "X-Rewards-Flights": "rwgobig",
+            "X-Rewards-Country": country, "X-Rewards-Language": language, "X-Rewards-IsMobile": "true"}
+
+
+def app_tasks(data) -> dict:
+    """The app's check-in and Read to Earn from its task list, with the account's country and balance."""
+    answer = _dict(_dict(data).get("response"))
+    found = {"country": str(_dict(_dict(answer.get("profile")).get("attributes")).get("country") or "").lower(),
+             "balance": _number(answer.get("balance"), None), "checkin": None, "read": None}
+    for promotion in answer.get("promotions") if isinstance(answer.get("promotions"), list) else []:
+        attrs = _dict(_dict(promotion).get("attributes"))
+        kind, done = str(attrs.get("type") or "").lower(), str(attrs.get("complete")).lower() == "true"
+        if kind == "checkin" and found["checkin"] is None:
+            found["checkin"] = {"done": done, "progress": _number(attrs.get("progress"))}
+        elif kind == "msnreadearn" and found["read"] is None and attrs.get("offerid"):
+            points, most = _number(attrs.get("pointprogress")), _number(attrs.get("pointmax"))
+            found["read"] = {"offer_id": str(attrs["offerid"]), "points": points, "most": most, "done": done or 0 < most <= points}
+    return found
+
+
+def app_activity(kind: str, country: str, offer_id: str = "") -> dict:
+    """What the app posts: 103 is the daily check-in, 101 with the offer one article read for Read to Earn."""
+    body = {"amount": 1, "country": country, "id": str(uuid.uuid4()), "type": 103 if kind == "checkin" else 101}
+    if kind == "checkin":
+        return body | {"channel": "SAAndroid", "attributes": {}, "risk_context": {}}
+    return body | {"attributes": {"offerid": offer_id}}
+
+
+def activity_points(data) -> int:
+    """The points one posted activity earned: 0 for a repeat or a refusal."""
+    answer = _dict(_dict(data).get("response"))
+    return 0 if answer.get("isDuplicate") is True else max(0, _number(_dict(answer.get("activity")).get("p")))
+
+
+def app_points(result: dict) -> int:
+    """The points this run's app tasks were confirmed to earn: the check-in's answer and Read to Earn's count."""
+    read = result.get("read")
+    return max(0, _number(result.get("checkin"))) + (max(0, read[1] - read[0]) if read and read[1] is not None else 0)
+
+
 class MsRewardsClaimer(MicrosoftClaimer):
     store_name = "msrewards"
 
@@ -408,6 +505,8 @@ class MsRewardsClaimer(MicrosoftClaimer):
             self.profile_name = "microsoft"
         self._used: set[str] = set()
         self._suggestions: list[str] = []
+        # The Related searches on the results page open now, which are clicked instead of typed.
+        self._related_here: list[str] = []
         self._headlines: list[str] = []
         self._bing_check = self._not_counted = self._no_results = False
         self._counter_before: dict | None = None
@@ -421,6 +520,7 @@ class MsRewardsClaimer(MicrosoftClaimer):
         self._quest_tried: list[dict] = []
         self._quest_done: list[str] = []
         self._today_points: int | None = None
+        self._app_result: dict = {}
         # Each install keeps a pace of its own; signed in by hand there is no e-mail, so the container's name stands in.
         self._pace = account_pace(cfg.ms_rewards_email or socket.gethostname())
         self._follow = account_follow(cfg.ms_rewards_email or socket.gethostname())
@@ -613,9 +713,10 @@ class MsRewardsClaimer(MicrosoftClaimer):
         logger.debug("Searches planned from the level, before Microsoft's counter is read: %d.", planned)
         tasks = len([s for s in state["sections"] if not s["done"]]) + len(quest_tasks_to_open(state))
         if cfg.dryrun:
+            app = ", the Bing app's check-in and Read to Earn" if cfg.ms_rewards_app else ""
             self.notify_games.append({"title": "Microsoft Rewards", "url": URL_HOME, "status": (
                 f"{tasks} dashboard task(s), {len(open_items)} daily set item(s), {planned} search(es), "
-                f"{state['ready']} points to claim (dry run)")})
+                f"{state['ready']} points to claim{app} (dry run)")})
             return
 
         await self._close_dialogs()
@@ -634,6 +735,18 @@ class MsRewardsClaimer(MicrosoftClaimer):
             earn = await self._do_earn_page(state, log)
             # Called even when the level says the searches are made: Microsoft's counter, read on the Earn page, decides.
             made = 0 if stopped else await self._do_searches(planned, made_before, state["per_search"])
+        if cfg.ms_rewards_app and (self._bing_check or self._not_counted or stopped):
+            logger.debug("Bing doubted the searches today, so the Bing app's tasks wait for tomorrow.")
+        elif cfg.ms_rewards_app:
+            # The points already earned are claimed below whatever happens here.
+            try:
+                await self._do_app(state, log.get("app") or {})
+            except Exception as exc:
+                logger.debug("The Bing app's tasks stopped on an error.", exc_info=True)
+                await self._app_failed(log.get("app") or {}, f"stopped by an error ({type(exc).__name__})")
+            if self._today_points is not None:
+                # Points breakdown was read before the app's tasks, so theirs are added to today's count.
+                self._today_points += app_points(self._app_result)
 
         after = await self._read_dashboard()
         if visit_earn:
@@ -653,11 +766,12 @@ class MsRewardsClaimer(MicrosoftClaimer):
         state["ready"] = ready_points(await self.page.evaluate(READY_JS))
         logger.debug("Rewards dashboard: loaded=%s balance=%s level=%s search=%s/%s a day, searched_today=%s, "
                      "ready=%s, streaks=%s, warning=%r, claim entry=%s, daily set=%s, sections=%s, quest tasks=%s, "
-                     "streak protection=%s, search boosts=%s", state["loaded"], state["balance"],
+                     "streak protection=%s, search boosts=%s, app check-in done=%s", state["loaded"], state["balance"],
                      state["level"], state["per_search"], state["search_points"], state["searched_today"], state["ready"],
                      sorted(state["streaks"]), state["warning"], json.dumps(state["claim_entry"])[:200],
                      [(i["offer_id"], i["done"]) for i in state["daily_set"]], [(s["id"], s["done"]) for s in state["sections"]],
-                     [(t["title"], t["done"]) for q in state["quests"] for t in q["tasks"]], state["protection"], state["perks"])
+                     [(t["title"], t["done"]) for q in state["quests"] for t in q["tasks"]], state["protection"], state["perks"],
+                     state["app_checkin"])
         if shot:
             await self.take_screenshot(shot, failed=False)
         return state
@@ -917,7 +1031,10 @@ class MsRewardsClaimer(MicrosoftClaimer):
             query = plain_letters(next_query(self._used, self._suggestions, self._headlines, follow=self._follow))
             # Marked as used before the search, so a search that fails is not picked again.
             self._used.add(query.lower())
-            found = await self._search(query)
+            related = next((s for s in self._related_here if plain_letters(s) == query), None)
+            found = await self._search_related(related) if related else None
+            if found is None:
+                found = await self._search(query)
             reason = await self._human_challenge_reason()
             if reason:
                 await self._count_check(self.store_name, reason)
@@ -999,6 +1116,35 @@ class MsRewardsClaimer(MicrosoftClaimer):
         await self.sleep(random.uniform(4, 7))
         results = await self.page.evaluate("document.querySelectorAll('#b_results > li').length")
         logger.debug("Searched '%s': %s result block(s).", query, results)
+        self._related_here = []
+        return isinstance(results, int) and results > 0
+
+    async def _search_related(self, text: str) -> bool | None:
+        """Click one of Bing's Related searches as a person follows one; None when it cannot be clicked, so it is typed instead."""
+        home = self.page
+        before = {t.target.target_id for t in self.browser.tabs}
+        if not await self._click_like_a_hand(RELATED_FINDER.replace("__TEXT__", json.dumps(text)), "related search"):
+            return None
+        self._related_here = []
+        opened = None
+        for _ in range(8):
+            await self.sleep(1)
+            await self.browser.update_targets()
+            opened = next((t for t in self.browser.tabs if t.target.target_id not in before), None)
+            if opened:
+                break
+        if opened is not None:
+            # Bing opens it in a new tab (live 7.12); the searches go on there and the earlier results close.
+            self.page, self._mouse_xy = opened, ()
+            await opened.bring_to_front()
+            try:
+                await home.close()
+            except Exception as e:
+                logger.debug("Could not close the earlier results tab: %s", e)
+        await self.sleep(random.uniform(3, 6))
+        results = await self.page.evaluate("document.querySelectorAll('#b_results > li').length")
+        logger.debug("Clicked the related search '%s' (%s tab, %s): %s result block(s).", text,
+                     "new" if opened else "same", self._short_url(await self._current_url()), results)
         return isinstance(results, int) and results > 0
 
     async def _read_results(self) -> None:
@@ -1008,6 +1154,7 @@ class MsRewardsClaimer(MicrosoftClaimer):
             found = json.loads(await self.page.evaluate(SUGGESTIONS_JS))
         except (TypeError, ValueError):
             found = []
+        self._related_here = [s for s in found if isinstance(s, str)]
         # A page without them keeps the earlier ones, so one natural query is not dropped for a headline at once.
         fresh = [s for s in found + self._suggestions if plain_letters(s).lower() not in self._used]
         self._suggestions = list(dict.fromkeys(fresh))[:20]
@@ -1049,6 +1196,162 @@ class MsRewardsClaimer(MicrosoftClaimer):
             return None
         state["balance"] = after["balance"]
         return gained
+
+    # ------------------------------------------------------------------
+    # The Bing phone app (MS_REWARDS_APP)
+    # ------------------------------------------------------------------
+
+    async def _do_app(self, state: dict, today: dict) -> None:
+        """The Bing app's daily check-in and Read to Earn, sent as the Android app with a key from this browser's sign-in."""
+        checkin_open = state["app_checkin"] is not True and not today.get("checkin_tried")
+        if _number(today.get("fails")) >= APP_TRIES or not (checkin_open or not today.get("read_done")):
+            logger.debug("Bing app: nothing left today (%s, check-in done on the dashboard=%s).", today, state["app_checkin"])
+            return
+        agent = await self.page.evaluate("navigator.userAgent")
+        found = re.search(r"Chrome/(\d+)", agent if isinstance(agent, str) else "")
+        chrome = found.group(1) if found else "131"
+        country, language = page_locale(str(await self.page.evaluate("document.documentElement.lang") or ""))
+        token = await self._app_token(app_user_agent(chrome))
+        if not token:
+            await self._app_failed(today, "the app's sign-in gave no key")
+            return
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                headers = app_headers(token, country, language, chrome)
+                data = await self._app_call(client, headers)
+                if data is None:
+                    await self._app_failed(today, "the app's task list did not load")
+                    return
+                tasks = app_tasks(data)
+                if tasks["country"] and tasks["country"] != country:
+                    country = tasks["country"]
+                    headers = app_headers(token, country, language, chrome)
+                logger.debug("Bing app tasks: check-in %s, Read to Earn %s, country %s, balance %s.",
+                             tasks["checkin"], tasks["read"], country, tasks["balance"])
+                checkin = tasks["checkin"]
+                # The dashboard's streak is Microsoft's own word on today; the list's "complete" may hold for days.
+                if checkin_open and checkin and (state["app_checkin"] is False or not checkin["done"]):
+                    await self._app_checkin(client, headers, country)
+                elif checkin_open:
+                    logger.debug("The app's list has no open check-in (%s), none sent.", checkin)
+                    if state["app_checkin"] is False and not checkin:
+                        self._app_result["checkin_missing"] = True
+                    await self._remember_app({"checkin_tried": True})
+                if not today.get("read_done"):
+                    if tasks["read"] and not tasks["read"]["done"]:
+                        await self._app_read(client, headers, country, tasks["read"])
+                    else:
+                        logger.debug("The app's list has no Read to Earn left today.")
+                        await self._remember_app({"read_done": True})
+        finally:
+            forget(token)
+
+    async def _app_failed(self, today: dict, reason: str) -> None:
+        """Report why the app's tasks stopped; after APP_TRIES such runs in a day they wait for tomorrow (mistake #6)."""
+        self._app_result["error"] = reason
+        await self._remember_app({"fails": _number(today.get("fails")) + 1})
+
+    async def _app_token(self, user_agent: str) -> str:
+        """A key for the app from its own sign-in, opened in a new tab of this signed-in browser; "" when none came."""
+        state = secrets.token_hex(16)
+        home, tab = self.page, await self.browser.get(app_authorize_url(state), new_tab=True)
+        seen = {"code": None, "url": ""}
+
+        async def ended() -> bool:
+            href = await tab.evaluate("window.location.href")
+            if isinstance(href, str):
+                seen["url"], seen["code"] = href, oauth_code(href, state)
+            return seen["code"] is not None
+
+        try:
+            for _ in range(30):
+                await asyncio.sleep(1)
+                if await ended():
+                    break
+            else:
+                where = f"{urlsplit(seen['url']).netloc}{urlsplit(seen['url']).path}"
+                logger.debug("The app's sign-in stopped on %s.", where)
+                self.page = tab
+                await self.take_screenshot("msrewards_app_signin")
+                if any(url_has_allowed_host(seen["url"], host) for host in APP_PROMPT_HOSTS):
+                    # A consent, a password or a check on Microsoft's sign-in: only you can answer it.
+                    await tab.bring_to_front()
+                    await self._wait_for_vnc_login(ended, store_key=self.store_name, custom_msg=self._vnc_notice(
+                        "Microsoft Rewards: the Bing app's sign-in needs you",
+                        "Microsoft asks something before the bot may do the Bing app's check-in and Read to Earn. "
+                        "Open the browser and answer it."))
+        finally:
+            self.page = home
+            await tab.close()
+            await home.bring_to_front()
+        code = seen["code"]
+        if not code:
+            logger.debug("The app's sign-in gave no code.")
+            return ""
+        hide(code)
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                reply = await client.post(APP_TOKEN, headers={"User-Agent": user_agent}, data={
+                    "grant_type": "authorization_code", "client_id": APP_CLIENT_ID, "code": code,
+                    "redirect_uri": APP_REDIRECT, "scope": APP_SCOPE})
+                answer = _dict(reply.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug("The app's key exchange failed: %s", exc)
+            return ""
+        finally:
+            # The code works once, so it is spent now either way.
+            forget(code)
+        token = str(answer.get("access_token") or "")
+        hide(token)
+        logger.debug("App key: HTTP %s, valid for %s s, error %r.", reply.status_code, answer.get("expires_in"), answer.get("error"))
+        return token
+
+    async def _app_call(self, client, headers: dict, activity: dict | None = None):
+        """One request to the app's Rewards service: the task list, or an activity when one is given; None when refused."""
+        try:
+            if activity is None:
+                reply = await client.get(f"{APP_API}?channel=SAAndroid&options=613", headers=headers | {"Cache-Control": "no-cache"})
+            else:
+                reply = await client.post(f"{APP_API}/activities", json=activity, headers=headers | {"Content-Type": "application/json"})
+            data = reply.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug("The app's Rewards service did not answer: %s", exc)
+            return None
+        if reply.status_code != 200 or _dict(data).get("code") not in (0, None):
+            logger.debug("The app's Rewards service refused (HTTP %s): %s", reply.status_code, reply.text[:300])
+            return None
+        return data
+
+    async def _app_checkin(self, client, headers: dict, country: str) -> None:
+        """Check in as the app opened today; its answer in points, or the dashboard's streak after, confirms it."""
+        await self.sleep(random.uniform(3, 8))
+        data = await self._app_call(client, headers, app_activity("checkin", country))
+        self._app_result["checkin"] = activity_points(data)
+        logger.debug("App check-in answered: %s", json.dumps(_dict(_dict(data).get("response")).get("activity")))
+        await self._remember_app({"checkin_tried": True})
+
+    async def _app_read(self, client, headers: dict, country: str, read: dict) -> None:
+        """Read to Earn one article at a time while each one counts, then the app's list says how far it got."""
+        earned = 0
+        for article in range(1, APP_MAX_READS + 1):
+            # The app reports an article once it has been read for a while.
+            await self.sleep(random.uniform(20, 50))
+            got = activity_points(await self._app_call(client, headers, app_activity("read", country, read["offer_id"])))
+            earned += got
+            logger.debug("Read to Earn article %d: +%d points.", article, got)
+            if got <= 0 or read["points"] + earned >= read["most"]:
+                break
+        data = await self._app_call(client, headers)
+        after = app_tasks(data)["read"] if data is not None else None
+        # A list without the task any more counts what Microsoft answered for each article.
+        now = after["points"] if after else read["points"] + earned if data is not None else None
+        self._app_result["read"] = (read["points"], now, read["most"])
+        # Finished or not counted, it is not read again today (mistake #6).
+        await self._remember_app({"read_done": True})
+
+    async def _remember_app(self, change: dict) -> None:
+        """Keep today's app work in the day's row, so a later run sends nothing twice."""
+        await self._today_row(lambda extra: {**extra, "app": {**_dict(extra.get("app")), **change}})
 
     # ------------------------------------------------------------------
     # Report and database
@@ -1115,6 +1418,19 @@ class MsRewardsClaimer(MicrosoftClaimer):
             guard = after.get("protection")
             line("Streak protection", URL_EARN, f"switched on, {guard['days']} days left" if guard and guard["on"]
                  else "failed: not switched on")
+        app = self._app_result
+        if app.get("error"):
+            line("Bing app", URL_HOME, f"failed: {app['error']}")
+        if "checkin" in app:
+            line("App check-in", URL_HOME, f"+{app['checkin']} points" if app["checkin"] > 0
+                 else "already done today" if after.get("app_checkin") is True else "failed: not counted by Microsoft")
+        elif app.get("checkin_missing"):
+            line("App check-in", URL_HOME, "failed: not in the app's task list")
+        if "read" in app:
+            before, now, most = app["read"]
+            line("Read to Earn", URL_HOME, "failed: Microsoft's count could not be read" if now is None
+                 else f"{now} of {most} points" if now >= most
+                 else f"failed: {now} of {most} points{'' if now > before else ', not counted'}")
         if claimed is None:
             line("Points", URL_HOME, f"failed: {after['ready']} points waiting, not claimed")
         gained = (after["balance"] - first["balance"]) if after["balance"] is not None and first["balance"] is not None else None
@@ -1145,11 +1461,12 @@ class MsRewardsClaimer(MicrosoftClaimer):
         made, stopped, quizzes = _number(today.get("made")), str(today.get("stopped") or ""), set(today.get("quizzes") or [])
         quests_checked = set(today.get("quests_checked") or [])
         counter_full, earn_idle = today.get("counter_full") is True, today.get("earn_idle") is True
+        app = _dict(today.get("app"))
         logger.debug("Today (%s) so far: %d searches, %d queries used in %d days, stopped=%r, quizzes opened=%s, "
-                     "punch cards checked=%d, counter full=%s, Earn idle=%s.", self._day, made, len(used), QUERY_DAYS, stopped,
-                     sorted(quizzes), len(quests_checked), counter_full, earn_idle)
+                     "punch cards checked=%d, counter full=%s, Earn idle=%s, Bing app=%s.", self._day, made, len(used), QUERY_DAYS,
+                     stopped, sorted(quizzes), len(quests_checked), counter_full, earn_idle, app)
         return {"made": made, "used": used, "stopped": stopped, "quizzes": quizzes,
-                "quests_checked": quests_checked, "counter_full": counter_full, "earn_idle": earn_idle}
+                "quests_checked": quests_checked, "counter_full": counter_full, "earn_idle": earn_idle, "app": app}
 
     async def _today_row(self, change) -> None:
         """Change today's search row's extra data and save it."""

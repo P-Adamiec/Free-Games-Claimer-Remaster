@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+from urllib.parse import quote, urlsplit
 from datetime import timezone
 
 import nodriver as uc
@@ -18,7 +19,7 @@ from src.core.claimer import (BaseClaimer, CAPTCHA_ANSWER_JS, CHALLENGE_JS, OTP_
 from src.core.config import cfg
 from src.core.database import async_session, get_or_create
 from src.core.display import vnc_viewers
-from src.core.run_state import (CAPTCHA_ENDS, CAPTCHA_UNSOLVED, book, booking_until, ends_before_next_run, is_booked,
+from src.core.run_state import (CAPTCHA_ENDS, CAPTCHA_HELD, CAPTCHA_UNSOLVED, book, booking_until, ends_before_next_run, is_booked,
                                 lost_before_next_run, mark_answered, mark_unanswered, needs_you, next_run, unbook_title,
                                 utc_text, waits_for_nobody)
 from src.core.url_security import url_has_allowed_host
@@ -34,6 +35,8 @@ API_BLADE = "/i/blades/free_content_blade"
 API_ME = "/i/users/me"
 # The account's acquired assets, the only trustworthy ownership signal.
 API_LIBRARY = "/i/library/search?count=100&source=acquired"
+# Fab hands the library out 24 at a time whatever `count` asks (live 7.12), the next page behind `next` (TODO 82).
+LIBRARY_PAGES = 40
 FAB_HOST = "www.fab.com"
 EPIC_LOGIN_HOST = "www.epicgames.com"
 
@@ -42,6 +45,9 @@ FREE_BLOCK_TYPE = "listings"
 
 # Buy now hands over to Epic's payment frame, which is where the asset is actually acquired.
 CHECKOUT_PATH = "/payment/web/purchase"
+# Fab's library can show a fresh asset several seconds after the checkout closes (PR #108).
+CONFIRM_ATTEMPTS = 3
+CONFIRM_DELAY = 6
 
 CHECKOUT_STATE_JS = """
 function () {
@@ -181,6 +187,28 @@ def parse_free_listings(blade: dict) -> list[dict]:
     return listings
 
 
+def library_uids(data) -> set:
+    """Every id on one library page: the entry's own and its listing's."""
+    uids = set()
+    for entry in (data or {}).get("results") or []:
+        listing = entry.get("listing") if isinstance(entry, dict) else None
+        for candidate in (entry, listing):
+            uid = candidate.get("uid") if isinstance(candidate, dict) else None
+            if uid:
+                uids.add(str(uid))
+    return uids
+
+
+def next_library_page(data) -> str | None:
+    """The next library page's path, None on the last one; only a `next` link back to www.fab.com is followed."""
+    link = (data or {}).get("next")
+    if isinstance(link, str) and url_has_allowed_host(link, "www.fab.com"):
+        parts = urlsplit(link)
+        return f"{parts.path}?{parts.query}"
+    cursor = ((data or {}).get("cursors") or {}).get("next") if isinstance((data or {}).get("cursors"), dict) else None
+    return f"{API_LIBRARY}&cursor={quote(cursor, safe='')}" if isinstance(cursor, str) and cursor else None
+
+
 # ----------------------------------------------------------------------
 # Claimer
 # ----------------------------------------------------------------------
@@ -200,6 +228,11 @@ class FabClaimer(BaseClaimer):
     # A meeting in noVNC claims only the kept assets; with you there every puzzle is yours at once.
     _meeting = False
     _with_you = False
+    # The checkout frame's id and the isolated world the bot reads it in, so the page's own scripts never see the reads (TODO 68).
+    _checkout_frame_id = None
+    _checkout_world_id = None
+    # Your library, read once per run before the claims (TODO 84); None until read, or when a page could not be read.
+    _library_ids = None
     # Who watched noVNC when you were last asked, so only a later connection counts as you coming.
     _seen_at_prompt = None
 
@@ -264,19 +297,20 @@ class FabClaimer(BaseClaimer):
                 return
 
             if booked_items is not None:
-                held = 0
+                held, held_names = 0, []
                 for kept in booked_items:
                     # A puzzle nobody answered at this meeting either: only an asset kept on its last run is still opened.
                     if waits_for_nobody(self.store_name) and not kept["last_chance"]:
                         held += 1
+                        held_names.append(kept["title"])
                         self.notify_games.append({"title": kept["title"], "url": kept["data"].get("url", ""),
                                                   "status": "failed:captcha"})
                         continue
                     await self._claim_listing(kept["data"])
-                self._captcha_held(held, "asset")
+                self._captcha_held(held, "asset", held_names)
                 return
 
-            held = 0
+            held, held_names = 0, []
             for item in listings:
                 ends = giveaway_end(item.get("ends"))
                 # On its last run an asset is still opened: with nobody there a puzzle ends it at once.
@@ -286,15 +320,16 @@ class FabClaimer(BaseClaimer):
                         continue
                     if not (cfg.eg_captcha_ask and self._book(item["title"], item, ends, False)):
                         held += 1
+                        held_names.append(item["title"])
                     continue
                 # Each further checkout could draw another puzzle, so after one an asset you lack waits for the next run.
                 if self._checkout_puzzle and not cfg.eg_captcha_ask and not ends_before_next_run(ends):
                     if not await self._already_recorded(item["uid"]):
                         logger.info("'%s' waits for the next run after a captcha in Epic's checkout.", item["title"])
-                        needs_you(self.store_name, 1, "asset", why=CAPTCHA_UNSOLVED)
+                        needs_you(self.store_name, 1, "asset", why=CAPTCHA_HELD, names=[item["title"]])
                     continue
                 await self._claim_listing(item)
-            self._captcha_held(held, "asset")
+            self._captcha_held(held, "asset", held_names)
 
             logger.info("Fab claimer finished.")
 
@@ -597,26 +632,64 @@ class FabClaimer(BaseClaimer):
         lowered = text.lower()
         return "free" in lowered and ("-100%" in lowered or "100% off" in lowered)
 
-    async def _owned_uids(self) -> set:
-        """The listing ids already on the account.
+    async def _library(self) -> set | None:
+        """Every asset id in your Fab library, all pages read once per run; None when a page cannot be read."""
+        if self._library_ids is not None:
+            return self._library_ids
+        path, ids, assets = API_LIBRARY, set(), 0
+        for page in range(1, LIBRARY_PAGES + 1):
+            try:
+                data = await self._fetch_json(path)
+            except Exception as exc:
+                logger.debug("Could not read the Fab library (page %d): %s", page, exc)
+                return None
+            assets += len((data or {}).get("results") or [])
+            ids |= library_uids(data)
+            path = next_library_page(data)
+            if not path:
+                break
+            await self.sleep(random.uniform(0.6, 1.6))
+        logger.debug("Fab library holds %d acquired asset(s) on %d page(s), read once for this run.", assets, page)
+        if path:
+            logger.debug("Fab library goes on past %d pages; an asset beyond them is opened as before.", LIBRARY_PAGES)
+        self._library_ids = ids
+        return ids
 
-        Read from the library API, never from page text: a description saying "download"
-        once produced false "claimed" reports.
+    async def _owns(self, uid: str, pages: int = LIBRARY_PAGES) -> bool:
+        """True when the asset is on the account, read from the library API page by page until it shows up.
+
+        Never from page text: a description saying "download" once produced false "claimed" reports.
         """
-        try:
-            data = await self._fetch_json(API_LIBRARY)
-        except Exception as exc:
-            logger.debug("Could not read the Fab library: %s", exc)
-            return set()
-        uids = set()
-        for entry in (data or {}).get("results") or []:
-            listing = entry.get("listing") if isinstance(entry, dict) else None
-            for candidate in (entry, listing):
-                uid = (candidate or {}).get("uid") if isinstance(candidate, dict) else None
-                if uid:
-                    uids.add(str(uid))
-        logger.debug("Fab library holds %d acquired asset(s).", len(uids))
-        return uids
+        path, assets = API_LIBRARY, 0
+        for page in range(1, pages + 1):
+            try:
+                data = await self._fetch_json(path)
+            except Exception as exc:
+                logger.debug("Could not read the Fab library (page %d): %s", page, exc)
+                return False
+            assets += len((data or {}).get("results") or [])
+            if uid in library_uids(data):
+                logger.debug("Fab library shows the asset on page %d.", page)
+                return True
+            path = next_library_page(data)
+            if not path:
+                logger.debug("Fab library holds %d acquired asset(s) on %d page(s), this one is not among them.", assets, page)
+                return False
+            await self.sleep(random.uniform(0.6, 1.6))
+        logger.debug("Fab library: the asset was not on the first %d page(s) (%d assets), reading stopped.", pages, assets)
+        return False
+
+    async def _confirm_in_library(self, uid: str) -> bool:
+        """True once the library shows the asset, read up to CONFIRM_ATTEMPTS times."""
+        for attempt in range(1, CONFIRM_ATTEMPTS + 1):
+            if attempt > 1:
+                await self.sleep(CONFIRM_DELAY)
+            # Only the last read walks every page, so a slow confirmation is not a burst of library requests.
+            if await self._owns(uid, LIBRARY_PAGES if attempt == CONFIRM_ATTEMPTS else 1):
+                logger.debug("Fab library shows the asset on read %d of %d.", attempt, CONFIRM_ATTEMPTS)
+                return True
+            logger.debug("Fab library does not show the asset yet (read %d of %d).", attempt, CONFIRM_ATTEMPTS)
+        return False
 
     async def _claim_listing(self, item: dict) -> None:
         """Open one asset page, confirm it really is free, then claim it."""
@@ -640,13 +713,14 @@ class FabClaimer(BaseClaimer):
             logger.warning("A security check is blocking the Fab page for '%s'.", title)
             self.notify_games.append({"title": title, "url": url, "status": "failed:blocked"})
             lost = lost_before_next_run(self._ends_now)
-            needs_you(self.store_name, 1, "asset", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED)
+            needs_you(self.store_name, 1, "asset", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED, names=[title])
             return
 
         state = await self._page_state()
         logger.debug("Listing page: title=%r buttons=%r", state.get("title"), state.get("buttons"))
 
-        if uid in await self._owned_uids():
+        owned = await self._library()
+        if owned is not None and uid in owned:
             logger.info("'%s' already in library.", title)
             self.notify_games.append({"title": title, "url": url, "status": "existed"})
             await self._remember(uid, title, url, "existed")
@@ -703,10 +777,12 @@ class FabClaimer(BaseClaimer):
         state = await self._page_state()
         logger.debug("Fab page after the claim click: %r", (state.get("body") or "")[:400])
 
-        if uid in await self._owned_uids():
+        if await self._confirm_in_library(uid):
             logger.info("✓ Claimed '%s' successfully!", title)
             status = "claimed"
             unbook_title(self.store_name, title)
+            if self._library_ids is not None:
+                self._library_ids.add(uid)
         elif self._puzzle_asked:
             # A puzzle handed to you that vanished with no asset behind it expired unsolved.
             self._checkout_puzzle = True
@@ -799,13 +875,37 @@ class FabClaimer(BaseClaimer):
             if node.node_name == "IFRAME" and CHECKOUT_PATH in self._node_attrs(node).get("src", ""):
                 # The <iframe> itself, kept to know where the frame sits on the page for a mouse click.
                 self._checkout_iframe = node
+                if node.frame_id != self._checkout_frame_id:
+                    self._checkout_frame_id, self._checkout_world_id = node.frame_id, None
                 return getattr(node, "content_document", None)
         return None
+
+    async def _checkout_world(self, fresh: bool = False):
+        """The isolated world in the checkout frame, made once per frame and again when the frame has moved on."""
+        if fresh or self._checkout_world_id is None:
+            self._checkout_world_id = await self.page.send(
+                uc.cdp.page.create_isolated_world(frame_id=self._checkout_frame_id, grant_univeral_access=True))
+            logger.debug("Reading Epic's checkout frame in an isolated world (context %s).", self._checkout_world_id)
+        return self._checkout_world_id
+
+    async def _resolve_in_checkout(self, node):
+        """A handle on the node: the frame's document in the isolated world, the <iframe> on the Fab page as Epic does."""
+        if node.node_name == "IFRAME":
+            return await self.page.send(uc.cdp.dom.resolve_node(node_id=node.node_id))
+        if not self._checkout_frame_id:
+            raise RuntimeError("the checkout frame has no frame id")
+        try:
+            return await self.page.send(uc.cdp.dom.resolve_node(node_id=node.node_id, execution_context_id=await self._checkout_world()))
+        except Exception as exc:
+            # The frame's next step is a new document, and the old world went with the old one.
+            logger.debug("The checkout frame's isolated world is gone (%s), making a new one.", exc)
+            return await self.page.send(uc.cdp.dom.resolve_node(
+                node_id=node.node_id, execution_context_id=await self._checkout_world(fresh=True)))
 
     async def _checkout_eval(self, document, function_declaration: str, *args):
         """Run JS on a node of the pierced page (the checkout frame's document, or the <iframe>) and parse what it returns."""
         try:
-            handle = await self.page.send(uc.cdp.dom.resolve_node(node_id=document.node_id))
+            handle = await self._resolve_in_checkout(document)
             result = await self.page.send(uc.cdp.runtime.call_function_on(
                 function_declaration=function_declaration,
                 object_id=handle.object_id,
@@ -870,7 +970,7 @@ class FabClaimer(BaseClaimer):
         if not kept:
             self.notify_games.append({"title": title, "url": url, "status": "failed:captcha"})
             lost = lost_before_next_run(self._ends_now)
-            needs_you(self.store_name, 1, "asset", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED)
+            needs_you(self.store_name, 1, "asset", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED, names=[title])
 
     def _book(self, title: str, item, ends, last_chance: bool) -> bool:
         """Keep an asset whose puzzle nobody solved for a meeting with you in noVNC; False when there is no time for one."""

@@ -32,6 +32,19 @@ def _no_real_notifications(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _default_captcha_settings(monkeypatch):
+    """The owner's .env turns EG_CAPTCHA_ASK and EG_CAPTCHA_CLOSE on; a test starts from the defaults and sets its own."""
+    import src.stores.epic  # noqa: F401  loaded first, so the settings object it holds is among those set here
+    from src.core.config import cfg
+    # A test that reloads the config leaves modules holding an older settings object, so each one gets the defaults.
+    held = {id(cfg): cfg}
+    held.update({id(m.cfg): m.cfg for name, m in list(sys.modules.items()) if name.startswith("src.") and hasattr(m, "cfg")})
+    for settings in held.values():
+        monkeypatch.setattr(settings, "eg_captcha_ask", False)
+        monkeypatch.setattr(settings, "eg_captcha_close", False)
+
+
+@pytest.fixture(autouse=True)
 def _human_checks_in_tmp(monkeypatch, tmp_path):
     """A test that meets a human check writes it to its own folder, never to the real data/."""
     from src.core import human_checks

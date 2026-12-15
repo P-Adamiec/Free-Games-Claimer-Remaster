@@ -84,5 +84,10 @@ jobs:
           no-cache: true
           # Same platforms as Docker Hub, so Raspberry Pi users can pull from GHCR too.
           platforms: linux/amd64,linux/arm64
+          # The image knows which tag or branch it was built from, so the bot can tell a dev build from a release.
+          build-args: |
+            COMMIT=${{ github.sha }}
+            BRANCH=${{ github.ref_name }}
+            NOW=${{ github.event.head_commit.timestamp }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

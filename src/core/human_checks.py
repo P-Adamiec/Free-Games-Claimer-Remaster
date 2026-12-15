@@ -44,6 +44,38 @@ def record(store: str, puzzle: bool, where: str = "", now: datetime | None = Non
         logger.debug("Could not save the human check: %s", exc)
 
 
+# How a check ended, written onto its entry once known, so the file shows what solving or closing changes.
+CHECK_PASSED = "passed by itself"
+CHECK_SOLVED = "solved"
+CHECK_EXPIRED = "expired unsolved"
+CHECK_UNANSWERED = "not answered"
+CHECK_LEFT = "left for the next run"
+# Only an entry this fresh is settled, so a check that was never saved does not overwrite an old one.
+SETTLE_MINUTES = 60
+
+
+def settle(store: str, outcome: str | None = None, closed: bool = False, now: datetime | None = None) -> None:
+    """Note how the store's latest human check ended, or that the bot closed it (EG_CAPTCHA_CLOSE)."""
+    entries = load()
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(minutes=SETTLE_MINUTES)
+    for entry in reversed(entries):
+        if entry.get("store") == store:
+            when = _when(entry)
+            if not when or when < cutoff:
+                return
+            if outcome:
+                entry["outcome"] = outcome
+            if closed:
+                entry["closed"] = True
+            break
+    else:
+        return
+    try:
+        _path().write_text(json.dumps(entries[-MAX_ENTRIES:], indent=1), encoding="utf-8")
+    except Exception as exc:
+        logger.debug("Could not note how the human check ended: %s", exc)
+
+
 def _when(entry: dict) -> datetime | None:
     try:
         when = datetime.fromisoformat(str(entry.get("at")))
@@ -53,14 +85,24 @@ def _when(entry: dict) -> datetime | None:
 
 
 def week_summary(now: datetime | None = None) -> str:
-    """One line for the log, e.g. "epic 3 (2 puzzles), itchio 1"; empty when no store asked in the last seven days."""
+    """One line for the log, e.g. "epic 3 (2 puzzles; solved 1, left for the next run 1), itchio 1"; empty without checks."""
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=7)
     counts: dict[str, list[int]] = {}
+    ended: dict[str, dict[str, int]] = {}
     for entry in load():
         when = _when(entry)
         if when and when >= cutoff:
-            total = counts.setdefault(str(entry.get("store") or "?"), [0, 0])
+            store = str(entry.get("store") or "?")
+            total = counts.setdefault(store, [0, 0])
             total[0] += 1
             total[1] += entry.get("kind") == "puzzle"
-    return ", ".join(f"{store} {n} ({p} puzzle{'' if p == 1 else 's'})" if p else f"{store} {n}"
-                     for store, (n, p) in sorted(counts.items()))
+            tally = ended.setdefault(store, {})
+            for label in (entry.get("outcome"), "closed by the bot" if entry.get("closed") else None):
+                if label:
+                    tally[label] = tally.get(label, 0) + 1
+    parts = []
+    for store, (n, p) in sorted(counts.items()):
+        how = "; " + ", ".join(f"{label} {k}" for label, k in sorted(ended[store].items())) if ended[store] else ""
+        inside = (f"{p} puzzle{'' if p == 1 else 's'}" if p else "") + how
+        parts.append(f"{store} {n} ({inside.lstrip('; ')})" if inside else f"{store} {n}")
+    return ", ".join(parts)

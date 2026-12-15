@@ -227,6 +227,14 @@ class TestTheMask:
         hide("ab")
         assert redact("abcd abcde xabcd ab") == "*** abcde xabcd ab"
 
+    def test_a_spent_value_can_leave_the_mask(self):
+        from src.core.redact import forget
+        hide("one-day-key-123")
+        hide("kept-secret-456")
+        forget("one-day-key-123")
+        forget("never-hidden-789")
+        assert redact("one-day-key-123 kept-secret-456") == "one-day-key-123 ***"
+
     def test_a_name_read_from_a_page_is_masked_from_then_on(self):
         # Prime takes your first name from Amazon's header, Epic and GOG your profile name.
         from src.core.claimer import BaseClaimer
@@ -298,3 +306,35 @@ class TestTheMask:
     def test_the_log_handler_uses_it(self):
         import main
         assert any(isinstance(f, RedactFilter) for f in main.handler.filters)
+
+
+
+class TestTheLogFile:
+    """Owner, 6.12: the log is kept in data/logs too, so it outlives a recreated container; the same mask applies."""
+
+    def test_it_carries_the_mask_and_reads_as_plain_text(self, tmp_path):
+        import main
+        handler = main.log_file_handler(tmp_path / "logs")
+        assert any(isinstance(f, RedactFilter) for f in handler.filters)
+        record = logging.LogRecord("fgc.epic", logging.INFO, __file__, 1, "🎮 [bold magenta]Found 2 games[/bold magenta] for %s",
+                                   ("p.adamiec@example.com",), None)
+        for f in handler.filters:
+            f.filter(record)
+        line = handler.format(record)
+        handler.close()
+        assert "Found 2 games for" in line and "[bold" not in line and "p.adamiec@example.com" not in line
+
+    def test_it_stays_small(self):
+        import main
+        assert main.LOG_FILE_BYTES * (main.LOG_FILE_KEEP + 1) <= 20 * 1024 * 1024
+
+    def test_a_folder_that_cannot_be_written_only_skips_the_file(self, tmp_path):
+        import main
+        blocker = tmp_path / "logs"
+        blocker.write_text("not a folder", encoding="utf-8")
+        assert main.log_file_handler(blocker) is None
+
+    def test_the_tests_never_get_it(self):
+        # Attached when the bot starts, not when main.py is imported, so test runs do not write to your data folder.
+        import main
+        assert not any(isinstance(h, main.RotatingFileHandler) for h in logging.getLogger().handlers)

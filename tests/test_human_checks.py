@@ -67,3 +67,69 @@ def test_every_check_the_shared_wait_meets_is_recorded_once(monkeypatch):
 def test_the_file_holds_no_account_data():
     human_checks.record("epic", False, "https://www.epicgames.com/id/login (Sign in)", now=NOW)
     assert set(json.loads(human_checks._path().read_text(encoding="utf-8"))[0]) == {"at", "store", "kind", "where"}
+
+
+
+class TestHowACheckEnded:
+    """Owner, 6.12: to tell whether solving or closing puzzles helps, each check keeps how it ended."""
+
+    def test_the_latest_entry_of_that_store_is_settled(self):
+        now = datetime.now(timezone.utc)
+        human_checks.record("epic", True, "a", now=now - timedelta(minutes=5))
+        human_checks.record("itchio", False, "b", now=now - timedelta(minutes=4))
+        human_checks.record("epic", True, "c", now=now - timedelta(minutes=3))
+        human_checks.settle("epic", human_checks.CHECK_SOLVED, now=now)
+        human_checks.settle("epic", closed=True, now=now)
+        epic = [e for e in human_checks.load() if e["store"] == "epic"]
+        assert "outcome" not in epic[0] and epic[1]["outcome"] == "solved" and epic[1]["closed"] is True
+
+    def test_an_old_entry_is_left_alone(self):
+        now = datetime.now(timezone.utc)
+        human_checks.record("epic", True, "a", now=now - timedelta(hours=3))
+        human_checks.settle("epic", human_checks.CHECK_SOLVED, now=now)
+        assert "outcome" not in human_checks.load()[0]
+
+    def test_the_weekly_line_counts_the_outcomes(self):
+        now = datetime.now(timezone.utc)
+        for outcome in (human_checks.CHECK_SOLVED, human_checks.CHECK_SOLVED, human_checks.CHECK_LEFT):
+            human_checks.record("epic", True, "p", now=now)
+            human_checks.settle("epic", outcome, now=now)
+        human_checks.settle("epic", closed=True, now=now)
+        assert human_checks.week_summary(now) == "epic 3 (3 puzzles; closed by the bot 1, left for the next run 1, solved 2)"
+
+
+def test_the_shared_wait_notes_how_each_check_ended(monkeypatch):
+    import src.core.claimer as claimer_module
+    ended = []
+    monkeypatch.setattr(claimer_module, "settle_check", lambda store, outcome=None, closed=False: ended.append(outcome))
+    monkeypatch.setattr(claimer_module, "record_check", lambda *a, **k: None)
+    monkeypatch.setattr(claimer_module.cfg, "debug", False)
+
+    class Claimer(claimer_module.BaseClaimer):
+        store_name = "epic"
+
+    def wait(present, ask, vnc=True):
+        claimer = Claimer.__new__(Claimer)
+        claimer.page = None
+        seen = list(present)
+
+        async def look():
+            return seen.pop(0) if seen else False
+
+        async def reason():
+            return "frame: hcaptcha"
+
+        async def vnc_wait(check, **kwargs):
+            return vnc
+
+        async def nap(_s):
+            return None
+        claimer._wait_for_vnc_login = vnc_wait
+        monkeypatch.setattr(claimer_module.asyncio, "sleep", nap)
+        return asyncio.run(claimer._wait_out_challenge("Epic", settle=2, present_fn=look, reason_fn=reason, ask=ask))
+
+    assert wait([True, False], ask=False) is True
+    assert wait([True, True, True], ask=False) is False
+    assert wait([True, True, True], ask=True, vnc=True) is True
+    assert wait([True, True, True], ask=True, vnc=False) is False
+    assert ended == ["passed by itself", "left for the next run", "solved", "not answered"]

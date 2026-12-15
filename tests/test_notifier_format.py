@@ -230,6 +230,9 @@ class TestFailureScreenshots:
             def screenshot_path(self, *parts):
                 return tmp_path.joinpath(*parts)
 
+            def screenshot_label(self, name):
+                return claimer.BaseClaimer.screenshot_label(self, name)
+
             async def notify(self, message, **kwargs):
                 self.sent.append((message, kwargs.get("screenshot_path")))
 
@@ -365,3 +368,19 @@ class TestALongMessageArrivesInParts:
     def test_discord_uses_the_same_split(self):
         source = (ROOT / "src" / "core" / "notifier.py").read_text(encoding="utf-8")
         assert "split_message(message, DISCORD_MAX)" in source.split("async def send_discord", 1)[1].split("\ndef ", 1)[0]
+
+
+class TestSideStoreScreenshotsNameTheirSite:
+    """Live 15.12: IndieGala's captcha came as "📸 gamerpower: challenge_indiegala_…"."""
+
+    @pytest.mark.parametrize("name,expected", [
+        ("challenge_indiegala", "IndieGala"), ("indiegala_wheel", "IndieGala"), ("fanatical_fail_Game", "Fanatical"),
+        ("itchio_fail_Game", "Itch.io"), ("challenge_alienware", "Alienware Arena"), ("something_else", "gamerpower"),
+        ("fanatical_fail_IndieGala_Pack", "Fanatical")])
+    def test_the_label_follows_the_site(self, name, expected):
+        from src.stores.gamerpower import GamerPowerClaimer
+        assert GamerPowerClaimer().screenshot_label(name) == expected
+
+    def test_a_store_of_its_own_keeps_its_name(self):
+        from src.stores.steam import SteamClaimer
+        assert SteamClaimer().screenshot_label("challenge_steam") == "steam"

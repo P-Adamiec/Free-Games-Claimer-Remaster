@@ -1296,3 +1296,424 @@ class TestSuggestionsLastPastAPageWithout:
         stub._suggestions = []
         kept = self._read(stub, [[f"old {i}" for i in range(15)], [f"new {i}" for i in range(10)]])
         assert kept[:10] == [f"new {i}" for i in range(10)] and len(kept) == 20
+
+
+def app_list(read_points: int = 0, checkin_done: bool = False) -> dict:
+    """The app's task list the way the Polish account answered on 2026-12-06, trimmed to what the bot reads."""
+    return {"code": 0, "response": {"balance": 4504, "profile": {"attributes": {"country": "pl"}}, "promotions": [
+        {"name": "ENUS_readarticle3_30points_Default", "attributes": {
+            "type": "msnreadearn", "offerid": "ENUS_readarticle3_30points", "pointmax": "30", "pointprogress": str(read_points),
+            "complete": "True" if read_points >= 30 else "False"}},
+        {"name": "Gamification_Sapphire_DailyCheckIn_Promotion", "attributes": {
+            "type": "checkin", "offerid": "Gamification_Sapphire_DailyCheckIn", "progress": "0", "hidden": "True",
+            "complete": str(checkin_done), "day_1_points": "5", "day_2_points": "5"}},
+        {"name": "Sapphire_AppNewBonus_addWidget_info", "attributes": {
+            "type": "sapphire", "offerid": "Sapphire_AppNewBonus_addWidget_offer", "max": "50", "complete": "False"}},
+        {"name": "WW_NewLevel3_search_PC", "attributes": {"type": "search", "max": "60", "progress": "60", "complete": "True"}}]}}
+
+
+def bingapp_streak(done: bool) -> list:
+    return ["$", "$L87", None, {"type": "streak", "model": {"streak": {
+        "partner": "bingapp", "activitiesCompleted": int(done), "activitiesTotal": 1, "isCurrentDayCompleted": done}}}]
+
+
+class _AppPage(_Page):
+    async def bring_to_front(self):
+        return None
+
+
+class TestBingApp:
+    """MS_REWARDS_APP: the key from the app's own sign-in, its task list, the check-in and Read to Earn."""
+
+    def test_the_code_comes_only_from_the_app_sign_in_page_with_its_own_state(self):
+        end = "https://login.live.com/oauth20_desktop.srf"
+        assert rewards.oauth_code(f"{end}?code=M.C1-abc&state=s1", "s1") == "M.C1-abc"
+        assert rewards.oauth_code(f"{end}?code=M.C1-abc&state=other", "s1") == ""
+        assert rewards.oauth_code(f"{end}?error=access_denied&state=s1", "s1") == ""
+        assert rewards.oauth_code("https://login.live.com/oauth20_authorize.srf?state=s1", "s1") is None
+        assert rewards.oauth_code("https://login.live.com.example.net/oauth20_desktop.srf?code=x&state=s1", "s1") is None
+        assert rewards.oauth_code(f"https://example.net/?next={end}?code=x&state=s1", "s1") is None
+        url = rewards.app_authorize_url("s1")
+        assert url.startswith("https://login.live.com/oauth20_authorize.srf?") and "state=s1" in url and "client_id=0000000040170455" in url
+
+    def test_the_task_list_gives_the_check_in_read_to_earn_and_the_country(self):
+        tasks = rewards.app_tasks(app_list())
+        assert tasks["country"] == "pl" and tasks["balance"] == 4504
+        assert tasks["checkin"] == {"done": False, "progress": 0}
+        assert tasks["read"] == {"offer_id": "ENUS_readarticle3_30points", "points": 0, "most": 30, "done": False}
+        assert rewards.app_tasks(app_list(read_points=30, checkin_done=True))["read"]["done"] is True
+        assert rewards.app_tasks(app_list(checkin_done=True))["checkin"]["done"] is True
+        assert rewards.app_tasks(None) == {"country": "", "balance": None, "checkin": None, "read": None}
+
+    def test_every_request_comes_from_one_android_app(self):
+        checkin, read = rewards.app_activity("checkin", "pl"), rewards.app_activity("read", "pl", "ENUS_readarticle3_30points")
+        assert checkin["type"] == 103 and checkin["channel"] == "SAAndroid" and checkin["country"] == "pl"
+        assert read["type"] == 101 and read["attributes"] == {"offerid": "ENUS_readarticle3_30points"} and "channel" not in read
+        assert checkin["id"] != read["id"] != rewards.app_activity("read", "pl", "x")["id"]
+        headers = rewards.app_headers("tok", "pl", "pl", "131")
+        assert headers["X-Rewards-AppId"].startswith("SAAndroid/") and "Android" in headers["User-Agent"]
+        assert "Chrome/131.0.0.0" in headers["User-Agent"] and not any(w in json.dumps(headers) for w in ("iPad", "iOS", "SAIOS"))
+
+    def test_points_are_what_microsoft_answered_and_a_repeat_counts_none(self):
+        assert rewards.activity_points({"response": {"activity": {"p": 5, "type": 103}, "isDuplicate": False}}) == 5
+        assert rewards.activity_points({"response": {"activity": {"p": 5}, "isDuplicate": True}}) == 0
+        assert rewards.activity_points(None) == 0
+
+    def test_country_and_language_come_from_the_page(self):
+        assert rewards.page_locale("pl-PL") == ("pl", "pl")
+        assert rewards.page_locale("en-GB") == ("gb", "en")
+        assert rewards.page_locale("de") == ("de", "de")
+        assert rewards.page_locale("") == ("us", "en")
+
+    def test_the_dashboard_says_whether_the_app_check_in_is_done(self):
+        assert read_dashboard(DASHBOARD)["app_checkin"] is None
+        assert read_dashboard(page(BALANCE, MEMBERSHIP, bingapp_streak(False)))["app_checkin"] is False
+        assert read_dashboard(page(BALANCE, MEMBERSHIP, bingapp_streak(True)))["app_checkin"] is True
+
+    def _app(self, stub, answers, today=None, checkin_on_dashboard=False, checkin_after=None):
+        """Run the app step against a stand-in service; returns what was posted and what was remembered."""
+        posted, remembered, lists = [], [], iter(answers["lists"])
+        stub.page = _AppPage({"navigator.userAgent": "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", "documentElement.lang": "pl-PL"})
+
+        async def token(user_agent):
+            assert user_agent == rewards.app_user_agent("131")
+            key = answers.get("token", "EwB-key-of-the-day-0001")
+            rewards.hide(key)
+            return key
+
+        async def call(client, headers, activity=None):
+            if activity is None:
+                return next(lists)
+            posted.append((activity, headers["X-Rewards-Country"]))
+            points = answers["checkin"] if activity["type"] == 103 else answers["reads"].pop(0)
+            return {"code": 0, "response": {"activity": {"p": points}, "isDuplicate": False}}
+
+        async def remember(change):
+            remembered.append(change)
+
+        stub._app_token, stub._app_call, stub._remember_app = token, call, remember
+        asyncio.run(stub._do_app(dict(read_dashboard(DASHBOARD), app_checkin=checkin_on_dashboard), today or {}))
+        stub._report(read_dashboard(DASHBOARD), dict(read_dashboard(DASHBOARD), app_checkin=checkin_after), NO_EARN, 0, 0, 0, 0)
+        return posted, remembered
+
+    def test_a_day_checks_in_once_and_reads_until_microsoft_counts_the_most(self, stub):
+        posted, remembered = self._app(stub, {"lists": [app_list(), app_list(read_points=30)], "checkin": 5, "reads": [3] * 12})
+        assert [a["type"] for a, _ in posted] == [103] + [101] * 10
+        assert {country for _, country in posted} == {"pl"}
+        assert remembered == [{"checkin_tried": True}, {"read_done": True}]
+        assert status(stub, "App check-in") == "+5 points" and status(stub, "Read to Earn") == "30 of 30 points"
+
+    def test_reading_stops_at_the_first_article_not_counted(self, stub):
+        posted, remembered = self._app(stub, {"lists": [app_list(checkin_done=True), app_list(read_points=3)],
+                                              "checkin": 0, "reads": [3, 0, 3]}, checkin_on_dashboard=True)
+        assert [a["type"] for a, _ in posted] == [101, 101]
+        assert remembered == [{"read_done": True}]
+        assert status(stub, "Read to Earn") == "failed: 3 of 30 points"
+
+    def test_a_check_in_microsoft_did_not_count_is_reported(self, stub):
+        self._app(stub, {"lists": [app_list(read_points=30)], "checkin": 0, "reads": []})
+        assert status(stub, "App check-in") == "failed: not counted by Microsoft"
+
+    def test_a_check_in_the_phone_made_first_is_already_done_not_a_gain(self, stub):
+        self._app(stub, {"lists": [app_list(read_points=30)], "checkin": 0, "reads": []}, checkin_after=True)
+        assert status(stub, "App check-in") == "already done today"
+
+    def test_an_open_day_on_the_dashboard_wins_over_the_lists_done_check_in(self, stub):
+        posted, _ = self._app(stub, {"lists": [app_list(read_points=30, checkin_done=True)], "checkin": 10, "reads": []})
+        assert [a["type"] for a, _ in posted] == [103] and status(stub, "App check-in") == "+10 points"
+
+    def test_an_open_streak_the_list_does_not_name_is_reported(self, stub):
+        listed = app_list(read_points=30)
+        listed["response"]["promotions"] = [p for p in listed["response"]["promotions"] if p["attributes"]["type"] != "checkin"]
+        posted, remembered = self._app(stub, {"lists": [listed], "checkin": 5, "reads": []})
+        assert posted == [] and {"checkin_tried": True} in remembered
+        assert status(stub, "App check-in") == "failed: not in the app's task list"
+
+    def test_a_list_that_did_not_load_counts_as_a_failed_try(self, stub):
+        posted, remembered = self._app(stub, {"lists": [None], "checkin": 5, "reads": []}, today={"fails": 1})
+        assert posted == [] and remembered == [{"fails": 2}]
+        assert status(stub, "Bing app") == "failed: the app's task list did not load"
+
+    def test_the_key_leaves_the_mask_once_the_step_is_over(self, stub):
+        from src.core.redact import redact
+        self._app(stub, {"lists": [app_list(read_points=30, checkin_done=True)], "checkin": 0, "reads": []}, checkin_on_dashboard=None)
+        assert redact("EwB-key-of-the-day-0001") == "EwB-key-of-the-day-0001"
+
+    def test_nothing_is_sent_once_the_day_is_done_or_stopped(self, stub):
+        async def no_token():
+            raise AssertionError("no key is asked for")
+
+        stub._app_token = no_token
+        state = dict(read_dashboard(DASHBOARD), app_checkin=True)
+        asyncio.run(stub._do_app(state, {"read_done": True}))
+        asyncio.run(stub._do_app(dict(state, app_checkin=False), {"fails": 2, "read_done": False}))
+        asyncio.run(stub._do_app(dict(state, app_checkin=False), {"checkin_tried": True, "read_done": True}))
+
+    def test_no_key_counts_as_a_failed_try(self, stub):
+        posted, remembered = self._app(stub, {"token": "", "lists": [], "checkin": 5, "reads": []})
+        assert posted == [] and remembered == [{"fails": 1}]
+        assert status(stub, "Bing app") == "failed: the app's sign-in gave no key"
+
+    def test_the_key_exchange_comes_from_the_same_phone_and_no_secret_reaches_the_log(self, stub, monkeypatch):
+        from urllib.parse import parse_qs, urlsplit
+
+        from src.core.redact import redact
+        asked = {}
+
+        class Tab:
+            async def evaluate(self, expression):
+                return f"https://login.live.com/oauth20_desktop.srf?code=M.C5-sign-in-code-77&state={asked['state']}"
+
+            async def close(self):
+                return None
+
+        class Browser:
+            async def get(self, url, new_tab=False):
+                asked["state"], asked["new_tab"] = parse_qs(urlsplit(url).query)["state"][0], new_tab
+                return Tab()
+
+        class Reply:
+            status_code = 200
+
+            def json(self):
+                return {"access_token": "EwB-app-key-0042", "refresh_token": "M.R3-refresh-0099", "expires_in": 86399}
+
+        class Client:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def post(self, url, headers=None, data=None):
+                asked["form"], asked["headers"] = data, headers
+                return Reply()
+
+        async def instant(seconds):
+            return None
+
+        stub.browser, stub.page = Browser(), _AppPage()
+        monkeypatch.setattr(rewards.asyncio, "sleep", instant)
+        monkeypatch.setattr(rewards.httpx, "AsyncClient", Client)
+        assert asyncio.run(stub._app_token(rewards.app_user_agent("131"))) == "EwB-app-key-0042"
+        assert asked["new_tab"] is True and asked["form"]["code"] == "M.C5-sign-in-code-77"
+        assert asked["headers"] == {"User-Agent": rewards.app_user_agent("131")}
+        assert redact("key EwB-app-key-0042") == "key ***"
+        # The code works once, so it leaves the mask right after the exchange.
+        assert redact("M.C5-sign-in-code-77") == "M.C5-sign-in-code-77"
+
+
+    def _stuck(self, stub, monkeypatch, url):
+        """The app's sign-in on a tab that stays on `url` until you answer in noVNC; what the bot did."""
+        from urllib.parse import parse_qs, urlsplit
+        seen, home = {"asked": 0, "closed": False}, _AppPage()
+
+        class Tab:
+            address = url
+
+            async def evaluate(self, expression):
+                return self.address.format(state=seen["state"])
+
+            async def close(self):
+                seen["closed"] = True
+
+            async def bring_to_front(self):
+                return None
+
+        tab = Tab()
+
+        class Browser:
+            async def get(self, address, new_tab=False):
+                seen["state"] = parse_qs(urlsplit(address).query)["state"][0]
+                return tab
+
+        class Reply:
+            status_code = 200
+
+            def json(self):
+                return {"access_token": "EwB-key-after-consent-7"}
+
+        class Client:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def post(self, address, headers=None, data=None):
+                return Reply()
+
+        async def answered(check, **kwargs):
+            seen["asked"] += 1
+            tab.address = "https://login.live.com/oauth20_desktop.srf?code=M.C9-after-consent&state={state}"
+            return await check()
+
+        async def instant(seconds):
+            return None
+
+        monkeypatch.setattr(rewards.asyncio, "sleep", instant)
+        monkeypatch.setattr(rewards.httpx, "AsyncClient", Client)
+        stub.browser, stub.page, stub._wait_for_vnc_login = Browser(), home, answered
+        token = asyncio.run(stub._app_token("ua"))
+        return token, seen, stub.page is home
+
+    def test_a_consent_on_microsofts_account_pages_asks_you_and_then_goes_on(self, stub, monkeypatch):
+        token, seen, back_home = self._stuck(stub, monkeypatch, "https://account.live.com/Consent/Update?mkt=pl-PL")
+        assert token == "EwB-key-after-consent-7" and seen["asked"] == 1 and seen["closed"] and back_home
+
+    def test_a_page_that_is_no_sign_in_asks_nobody(self, stub, monkeypatch):
+        token, seen, back_home = self._stuck(stub, monkeypatch, "https://www.bing.com/?toWww=1")
+        assert token == "" and seen["asked"] == 0 and seen["closed"] and back_home
+
+class TestBingAppInTheRun:
+    """Where the app step sits in a run: never on a doubted account, never in the way of the claim."""
+
+    def _run(self, stub, monkeypatch, do_app, warning="", stopped="", app=None):
+        monkeypatch.setattr(rewards.cfg, "ms_rewards_app", True)
+        state = dict(read_dashboard(DASHBOARD), ready=0, warning=warning)
+        claimed, remembered = [], []
+
+        async def dashboard(load=True, shot=""):
+            return state
+
+        async def log():
+            return {"made": 19, "used": set(), "stopped": stopped, "quizzes": set(), "quests_checked": set(),
+                    "counter_full": True, "earn_idle": True, "app": app or {}}
+
+        async def url():
+            return "https://rewards.bing.com/dashboard"
+
+        async def claim(st):
+            claimed.append("claim")
+            return 0
+
+        async def remember(change):
+            remembered.append(change)
+
+        stub._read_dashboard, stub._search_log, stub._current_url, stub._claim = dashboard, log, url, claim
+        stub._close_dialogs, stub._do_daily_set, stub._do_dashboard_tasks, stub._do_app = _nothing, _nothing, _nothing, do_app
+        stub._remember_app = remember
+        asyncio.run(stub._collect())
+        return claimed, remembered
+
+    def test_a_limited_account_gets_no_app_tasks(self, stub, monkeypatch):
+        async def forbidden(*args):
+            raise AssertionError("a limited account must not get the app's tasks")
+
+        self._run(stub, monkeypatch, forbidden, warning="Microsoft shows its bot warning on the dashboard")
+
+    def test_after_bing_doubted_the_searches_the_app_waits_for_tomorrow(self, stub, monkeypatch):
+        async def forbidden(*args):
+            raise AssertionError("no app tasks after a Bing check")
+
+        self._run(stub, monkeypatch, forbidden, stopped="Bing check")
+        self._run(stub, monkeypatch, forbidden, stopped="counter did not move")
+
+    def test_an_error_in_the_app_never_stops_the_claim(self, stub, monkeypatch):
+        async def broken(state, today):
+            raise RuntimeError("tab went away")
+
+        claimed, remembered = self._run(stub, monkeypatch, broken, app={"fails": 1})
+        assert claimed == ["claim"] and remembered == [{"fails": 2}]
+        assert status(stub, "Bing app") == "failed: stopped by an error (RuntimeError)"
+
+    def test_the_days_row_reaches_the_app_and_its_points_join_todays(self, stub, monkeypatch):
+        seen = []
+
+        async def app_step(state, today):
+            seen.append(today)
+            stub._app_result.update(checkin=5, read=(0, 30, 30))
+
+        stub._today_points = 150
+        self._run(stub, monkeypatch, app_step, app={"checkin_tried": False})
+        assert seen == [{"checkin_tried": False}]
+        assert status(stub, "Today") == "+185 points, balance 1250"
+
+
+class TestARelatedSearchIsClicked:
+    """TODO 71, live 7.12: a clicked Related search carries Bing's FORM=QSRE1, the same text typed FORM=QBLH."""
+
+    def _run(self, stub, related_here, suggestions, clicked=True):
+        stub.related = []
+
+        async def related(text):
+            stub.related.append(text)
+            return clicked
+
+        stub._search_related, stub._related_here = related, related_here
+        stub._suggestions, stub._headlines = suggestions, []
+        TestSearchesStop()._run(stub, [], [], planned=1)
+
+    def test_one_on_the_page_is_clicked_by_its_own_text(self, stub):
+        self._run(stub, ["Wrocław pogoda"], ["Wrocław pogoda"])
+        assert stub.related == ["Wrocław pogoda"] and stub.searches == []
+        assert "wroclaw pogoda" in stub._used
+
+    def test_one_that_cannot_be_clicked_is_typed(self, stub):
+        self._run(stub, ["Wrocław pogoda"], ["Wrocław pogoda"], clicked=None)
+        assert stub.related == ["Wrocław pogoda"] and stub.searches == ["Wroclaw pogoda"]
+
+    def test_one_kept_from_an_earlier_page_is_typed(self, stub):
+        self._run(stub, [], ["badlands"])
+        assert stub.related == [] and stub.searches == ["badlands"]
+
+    def test_the_finder_reads_the_text_as_the_list_does(self):
+        normal = r"e.textContent.replace(/\s+/g, ' ').trim()"
+        assert normal in rewards.RELATED_FINDER and normal in rewards.SUGGESTIONS_JS
+        assert "#brsv3 .b_suggestionText" in rewards.RELATED_FINDER and "closest('a')" in rewards.RELATED_FINDER
+
+    def _follow(self, stub, opens_tab=True, clickable=True):
+        from types import SimpleNamespace
+        events = []
+
+        def tab(name):
+            async def front():
+                events.append(("front", name))
+
+            async def close():
+                events.append(("close", name))
+
+            async def evaluate(_js):
+                return 9
+            return SimpleNamespace(name=name, target=SimpleNamespace(target_id=name), bring_to_front=front, close=close,
+                                   evaluate=evaluate)
+
+        old = tab("old")
+        stub.page = old
+
+        async def update():
+            return None
+        stub.browser = SimpleNamespace(tabs=[old], update_targets=update)
+
+        async def click(finder, label):
+            events.append(("click", finder))
+            if clickable and opens_tab:
+                stub.browser.tabs.append(tab("new"))
+            return clickable
+
+        async def url():
+            return "https://www.bing.com/search?q=badlands&FORM=QSRE1"
+        stub._click_like_a_hand, stub._current_url = click, url
+        stub._related_here = ["badlands"]
+        result = asyncio.run(stub._search_related("badlands"))
+        return result, events
+
+    def test_the_new_tab_bing_opens_is_where_the_searches_go_on(self, stub):
+        result, events = self._follow(stub)
+        assert result is True and stub.page.name == "new" and stub._related_here == []
+        assert ("front", "new") in events and ("close", "old") in events
+        assert '=== "badlands")' in events[0][1]
+
+    def test_a_search_that_stays_in_its_tab_keeps_it(self, stub):
+        result, events = self._follow(stub, opens_tab=False)
+        assert result is True and stub.page.name == "old" and not [e for e in events if e[0] == "close"]
+
+    def test_nothing_clickable_leaves_the_page_and_the_list_alone(self, stub):
+        result, _ = self._follow(stub, clickable=False)
+        assert result is None and stub.page.name == "old" and stub._related_here == ["badlands"]

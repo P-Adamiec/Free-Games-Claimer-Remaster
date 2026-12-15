@@ -300,6 +300,26 @@ def page_is_dead(health: dict) -> bool:
     return inner <= DEAD_PAGE_RENDERED_MAX and source >= DEAD_PAGE_SOURCE_MIN
 
 
+def collect_confirmed(before: dict, after: dict, api_claimed, bal_before, bal_after) -> str:
+    """What shows that today's collect went through, "" when nothing does yet.
+
+    Another "Odbierz" on the page, such as a +30 coins offer, can outlive the check-in's own button (live 13.12).
+    """
+    before, after = before or {}, after or {}
+    if after.get("claimed"):
+        return "the page marks today collected"
+    if api_claimed:
+        return "the check-in calendar marks today collected"
+    if bal_before is not None and bal_after is not None and bal_after > bal_before:
+        return f"the balance grew from {bal_before} to {bal_after}"
+    if after.get("earnText") and not before.get("earnText"):
+        return f"the check-in button turned into '{after['earnText']}'"
+    # A page that drew nothing has no button either, so "gone" needs today's check-in on screen and not still open.
+    if after.get("todayCoins") is not None and not after.get("btnText") and not after.get("todayOpen"):
+        return "the collect button is gone"
+    return ""
+
+
 def today_from_payloads(payloads) -> dict:
     """Today's check-in as the API reports it, which no translation can change.
 
@@ -1449,6 +1469,7 @@ class AliExpressClaimer(BaseClaimer):
                     // nodriver does not serialise JS objects into Python dicts,
                     // so return a JSON string and parse it on the Python side.
                     return JSON.stringify({
+                        todayOpen: !!document.querySelector('[class*="aecoin-today-unchecked-"]'),
                         claimed: (btnText === null && earnText !== null) || todayChecked,
                         btnText: btnText,
                         earnText: earnText,
@@ -1466,6 +1487,30 @@ class AliExpressClaimer(BaseClaimer):
         except Exception as e:
             self.logger.debug("Failed to read check-in state: %s", e)
         return {}
+
+    async def _confirm_collect(self, before: dict, bal_before) -> bool:
+        """Read the page a few times after the collect click, then once more after a reload; True once something confirms it."""
+        for read in range(1, 5):
+            await self._human_pause(2.5, 4.5)
+            if read == 4:
+                # A fresh load showed the collected check-in without the +30 offer (live 14.12).
+                try:
+                    await self.page.reload(ignore_cache=False)
+                except Exception as exc:
+                    self.logger.debug("Could not reload the coin page: %s", exc)
+                # The reload is only sent, not awaited, so the old page could still be read.
+                await self._human_pause(3, 5)
+                after = await self._wait_for_checkin_state(timeout=20)
+            else:
+                after = await self._read_checkin_state()
+            await self._read_coin_api()  # refresh the balance and the check-in calendar
+            why = collect_confirmed(before, after, today_from_payloads(self._coin_payloads).get("claimed"),
+                                    bal_before, self._user_coins)
+            self.logger.debug("After the collect click (read %d%s): %s, balance %s -> %s; %s", read,
+                              ", reloaded" if read == 4 else "", after, bal_before, self._user_coins, why or "not confirmed yet")
+            if why:
+                return True
+        return False
 
     async def _wait_for_checkin_state(self, timeout: int = 15) -> dict:
         """Poll the coin page until the check-in widget actually renders.
@@ -1739,13 +1784,11 @@ class AliExpressClaimer(BaseClaimer):
             except Exception:
                 pass
 
+            # Read again right before the click: a label drawn during the scroll must not count as a change.
+            before = await self._read_checkin_state() or state
             self.logger.info("🎯 Clicking check-in button '%s'...", state["btnText"])
             if await self._click_collect(state["btnText"]):
-                await self._human_pause(2.5, 4.5)
-                after = await self._read_checkin_state()
-                await self._read_coin_api()  # refresh the balance and the check-in calendar
-                confirmed = today_from_payloads(self._coin_payloads).get("claimed")
-                if after.get("claimed") or confirmed or not after.get("btnText"):
+                if await self._confirm_collect(before, bal_before):
                     info = self._extract_checkin_info_from_api()
                     # Prefer the freshest balance from the API; if it didn't
                     # refetch, estimate the new total from the pre-collect
@@ -1758,10 +1801,19 @@ class AliExpressClaimer(BaseClaimer):
                     self._report(status)
                     await self.sleep(3)
                     return
-                self.logger.warning("Clicked collect but a collect button is still present, treating as not collected.")
+                self.logger.debug("Clicked collect, but neither the page, the calendar nor the balance confirmed it.")
 
-        # --- Not collected: two distinct terminal states -------------------
+        # --- Not collected: three distinct terminal states -----------------
         await self._dump_failure_state()
+
+        if collect_ready:
+            # A full day's offer that was clicked, or could not be, is never a bot flag (live 13.12).
+            if self._leave_to_next_run("the collect was not confirmed"):
+                return
+            self.logger.error("AliExpress did not confirm today's check-in after the click; open the app to see "
+                              "whether today is collected.")
+            self._report("failed, the collect was not confirmed, check the app today 🚫")
+            return
 
         if state.get("btnText"):
             # A collect button existed but the reward was capped at < min_coins:

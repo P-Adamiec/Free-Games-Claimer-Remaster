@@ -48,14 +48,24 @@ def mask_code(code) -> str:
 
 def hide(value, shown: str = "***") -> None:
     """Never let this value reach the log again, from any library; `shown` stands in for it."""
-    global _pattern
     text = str(value or "").strip()
     # Shorter values would cut into ordinary words and numbers; three letters still covers names like Ewa.
     if len(text) < 3 or _hidden.get(text) == shown:
         return
     _hidden[text] = shown
+    _compile()
+
+
+def forget(value) -> None:
+    """Stop masking a spent value, such as a one-day key, so the mask does not grow run after run."""
+    if _hidden.pop(str(value or "").strip(), None) is not None:
+        _compile()
+
+
+def _compile() -> None:
+    global _pattern
     words = "|".join(re.escape(v) for v in sorted(_hidden, key=len, reverse=True))
-    _pattern = re.compile(rf"(?<![A-Za-z0-9])(?:{words})(?![A-Za-z0-9])")
+    _pattern = re.compile(rf"(?<![A-Za-z0-9])(?:{words})(?![A-Za-z0-9])") if words else None
 
 
 def redact(text: str) -> str:

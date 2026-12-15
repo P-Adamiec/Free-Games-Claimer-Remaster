@@ -55,6 +55,12 @@ class TestPageStateOrder:
         for flow in ("'new_add'", "'new_get'", "'old_cta'"):
             assert PAGE_STATE_JS.index(flow) < owned_at
 
+    def test_a_dlc_without_its_base_game_is_read_before_ownership(self):
+        # Live 11.12: a disabled "Requires Base Game" button with no test id, so the page read as having no button at all.
+        assert PAGE_STATE_JS.index("'needs_base'") < PAGE_STATE_JS.index("'owned'")
+        clause = PAGE_STATE_JS.split("'needs_base'", 1)[0].rsplit("for (const btn", 1)[1]
+        assert "requires base game" in clause and "wymagana podstawowa wersja gry" in clause
+
     def test_the_reader_returns_json(self):
         # page.evaluate() hands back a CDP structure for a plain object, a string survives.
         assert PAGE_STATE_JS.strip().startswith("JSON.stringify(")
@@ -75,6 +81,11 @@ class TestAGameBlockedInYourRegion:
     def test_it_is_checked_after_every_real_button(self):
         # A product page with a button is never mistaken for the blocked one.
         assert PAGE_STATE_JS.index("'region'") > PAGE_STATE_JS.index("'owned'")
+
+    def test_the_whole_page_is_read_when_epic_drops_the_heading(self):
+        # PR #108: newer blocked pages carry the sentence outside <h1>.
+        region_check = PAGE_STATE_JS.split("'owned'", 1)[1]
+        assert "document.body?.innerText" in region_check
 
     @pytest.mark.parametrize("previous,expected", [
         ("claimed", "existed"), ("existed", "existed"),
@@ -160,7 +171,7 @@ class TestACheckoutPuzzleWaitsForTheNextRun:
 
     def test_after_a_puzzle_only_games_that_need_a_visit_wait_for_the_next_run(self):
         # Each further checkout could draw another puzzle; a game owned and read lately is not counted as waiting.
-        stop = self.CLAIM.index("if self._checkout_puzzles and not cfg.eg_captcha_ask")
+        stop = self.CLAIM.index("if self._checkout_puzzles and not self._asks_now()")
         assert self.CLAIM.index("not opened this run.") < stop < self.CLAIM.index("await self._open_game_page(")
         assert "if self._checkout_puzzles" not in self.RUN
 
@@ -645,7 +656,7 @@ class TestTheCheckoutCaptcha:
         assert "yourself" not in tail and '"notified"' not in tail
         # Only a captcha left unanswered in this run reaches "Needed you", and it says so.
         assert tail.count("needs_you(") == 1
-        assert 'needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED)' in tail
+        assert 'needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED, names=[title])' in tail
 
     def test_a_checkout_that_did_not_finish_reloads_the_page_once(self):
         # 15.10: four failed checkouts reloaded their pages three times each on a session under watch.
@@ -654,7 +665,7 @@ class TestTheCheckoutCaptcha:
     def test_a_security_check_nobody_solved_reaches_needed_you(self):
         stuck = re.sub(r"\s+", " ", self.CLAIM.split("Security check on '%s' not cleared", 1)[1][:500])
         # On its last run the game is not said to wait for the next one.
-        assert 'needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED)' in stuck
+        assert 'needs_you(self.store_name, 1, "game", why=CAPTCHA_ENDS if lost else CAPTCHA_UNSOLVED, names=[waiting_name])' in stuck
 
     def test_epic_decides_after_an_unsolved_captcha_game_by_game(self):
         # In the game, not the loop: only there is it known whether you already have it, so it is not counted as waiting.
@@ -667,8 +678,8 @@ class TestTheCheckoutCaptcha:
         run = re.sub(r"\s+", " ", source.split("async def run(", 1)[1].split("\n    async def ", 1)[0])
         # Epic's two weekly games end at the same minute: the second one must not be lost to the first one's puzzle.
         hold = run.index("self._captcha_holds(")
-        held = run.index(f"self._captcha_held(held, {item})", hold)
-        assert hold < run.index("held += 1 continue", hold) < run.index(f"await self.{loop}", hold) < held
+        held = run.index(f"self._captcha_held(held, {item}, held_names)", hold)
+        assert hold < run.index('held += 1 held_names.append(item["title"]) continue', hold) < run.index(f"await self.{loop}", hold) < held
         assert "break" not in run[hold:held]
 
 
@@ -1016,6 +1027,7 @@ class TestGamePagesAreOpenedSparingly:
     class _Stub:
         store_name, user = "epic", "u"
         _open_game_page = EpicGamesClaimer._open_game_page
+        _row_user = EpicGamesClaimer._row_user
         _click_game_tile = EpicGamesClaimer._click_game_tile
 
         def __init__(self, challenge=(), cleared=False, tile=False, path="/"):
@@ -1137,6 +1149,28 @@ class TestGamePagesAreOpenedSparingly:
         run = (Path(__file__).resolve().parent.parent / "src" / "stores" / "epic.py").read_text(encoding="utf-8")
         assert '(game["url"], game["url"] not in self._platform_labels)' in run and 'todo.append((game["final_url"], False))' in run
 
+    @staticmethod
+    def _grey_then(stub, *states):
+        reads = list(states)
+
+        async def page_state(tries=15):
+            stub.reads += 1
+            return reads.pop(0)
+
+        async def shot(name, failed=True):
+            return None
+        stub._page_state, stub.take_screenshot = page_state, shot
+        return stub
+
+    def test_a_page_that_stays_grey_is_opened_once_more(self, row):
+        # Live 26.11: Firestone's buy box had not drawn after 15 s, and the game was reported failed.
+        stub = self._claim(self._grey_then(self._Stub(), {"text": "", "flow": "unknown"}, {"flow": "owned", "text": "in library"}))
+        assert stub.loads == [self.URL, self.URL] and stub.notify_games[-1]["status"] == "existed"
+
+    def test_a_page_still_grey_after_that_is_a_failure(self, row):
+        stub = self._claim(self._grey_then(self._Stub(), {"text": "", "flow": "unknown"}, {"text": "", "flow": "unknown"}))
+        assert stub.loads == [self.URL, self.URL] and stub.notify_games[-1]["status"] == "failed" and row.status == "failed"
+
     def test_a_game_from_gamerpower_is_opened_by_its_address(self, row):
         stub = self._claim(self._Stub(tile=True, path="/en-US/p/out-of-sight"))
         assert stub.loads == [self.URL]
@@ -1165,3 +1199,116 @@ class TestOneAccountKey:
         source = (self.ROOT / "src" / "stores" / store).read_text(encoding="utf-8")
         assert source.count(f"account_key(cfg.{setting}, self.user)") == count
         assert 'user=self.user or "unknown"' not in source and '(self.user or "unknown")' not in source
+
+
+
+class TestAGameThatMeetsAPuzzleAgain:
+    """Live 3.12 to 5.12: every Epic checkout met a puzzle at every run, nobody was asked, and one game held back the others."""
+
+    def test_the_puzzle_is_remembered_for_a_week(self):
+        from types import SimpleNamespace
+
+        from src.stores.epic import note_puzzle, puzzle_lately
+        row = SimpleNamespace(extra=None)
+        assert puzzle_lately(row) is False
+        note_puzzle(row, now=datetime.now(timezone.utc) - timedelta(days=1))
+        assert puzzle_lately(row) is True
+        note_puzzle(row, now=datetime.now(timezone.utc) - timedelta(days=8))
+        assert puzzle_lately(row) is False and puzzle_lately(None) is False
+
+    def test_it_is_tried_after_the_others(self):
+        from src.stores.epic import tried_last
+        todo = [("https://store.epicgames.com/en-US/p/strange-antiquities-e37660", True),
+                ("https://store.epicgames.com/en-US/p/hidden-around-the-world-android-1a2b3c", False),
+                ("https://store.epicgames.com/en-US/p/hidden-around-the-world-ios-4d5e6f", False)]
+        assert [u.rsplit("/", 1)[-1] for u, _ in tried_last(todo, {"strange-antiquities-e37660"})] == [
+            "hidden-around-the-world-android-1a2b3c", "hidden-around-the-world-ios-4d5e6f", "strange-antiquities-e37660"]
+        assert tried_last(todo, set()) == todo
+
+    def _clear(self, monkeypatch, before, ask_setting=False):
+        import src.stores.epic as epic
+        monkeypatch.setattr(epic.cfg, "eg_captcha_ask", ask_setting)
+        monkeypatch.setattr(epic, "vnc_viewers", lambda: set())
+        claimer, waited, kept = EpicGamesClaimer(), [], []
+        claimer._puzzle_streak, claimer._claiming_url = before, "https://store.epicgames.com/en-US/p/strange-antiquities-e37660"
+
+        async def reason():
+            return "frame: https://newassets.hcaptcha.com/captcha/v1/x/static/"
+
+        async def wait_out(label, **kwargs):
+            waited.append(kwargs["ask"])
+            return False
+        claimer._checkout_challenge_reason, claimer._wait_out_challenge = reason, wait_out
+        claimer._book = lambda title, data, ends, last_chance: kept.append(title) or True
+        cleared = asyncio.run(claimer._clear_checkout_challenge("Strange Antiquities"))
+        return cleared, waited, kept
+
+    def test_after_a_puzzle_in_an_earlier_run_any_puzzle_is_handed_to_you(self, monkeypatch):
+        # Live 5.12: the puzzle came first on Hidden around the World, a game that had never met one.
+        cleared, waited, kept = self._clear(monkeypatch, before=True)
+        assert cleared is False and waited == [True] and kept == ["Strange Antiquities"]
+
+    def test_a_first_puzzle_still_only_waits_for_the_next_run(self, monkeypatch):
+        cleared, waited, kept = self._clear(monkeypatch, before=False)
+        assert cleared is False and waited == [False] and kept == []
+
+    def test_a_game_stopped_by_a_puzzle_is_noted(self):
+        claim = (Path(__file__).resolve().parent.parent / "src" / "stores" / "epic.py").read_text(encoding="utf-8")
+        stopped = claim.split("A captcha in Epic's checkout stopped", 1)[1].split("else:", 1)[0]
+        assert "note_puzzle(obj)" in stopped
+        assert "self._puzzle_streak = bool(puzzled)" in claim
+        # A game you already have does not keep the streak going.
+        assert "puzzle_lately(row) and row.status not in RECHECKED" in claim
+
+    def test_in_a_streak_the_games_after_a_puzzle_are_opened_too(self):
+        claim = (Path(__file__).resolve().parent.parent / "src" / "stores" / "epic.py").read_text(encoding="utf-8")
+        assert "if self._checkout_puzzles and not self._asks_now() and not last_chance:" in claim
+        assert "elif not (self._asks_now() and self._book(" in claim
+
+
+
+class TestAnUnsolvedPuzzleIsClosedLikeAPerson:
+    """Owner, 5.12: a puzzle left open behind the bot may count against the account; EG_CAPTCHA_CLOSE tests closing it."""
+
+    def _run(self, monkeypatch, setting):
+        import src.stores.epic as epic
+        monkeypatch.setattr(epic.cfg, "eg_captcha_ask", False)
+        monkeypatch.setattr(epic.cfg, "eg_captcha_close", setting)
+        claimer, closed = EpicGamesClaimer(), []
+
+        async def reason():
+            return "frame: https://newassets.hcaptcha.com/captcha/v1/x/static/"
+
+        async def wait_out(label, **kwargs):
+            return False
+
+        async def close(title):
+            closed.append(title)
+        claimer._checkout_challenge_reason, claimer._wait_out_challenge = reason, wait_out
+        claimer._close_unsolved_puzzle = close
+        asyncio.run(claimer._clear_checkout_challenge("Strange Antiquities"))
+        return closed
+
+    @pytest.mark.parametrize("setting,expected", [(True, ["Strange Antiquities"]), (False, [])])
+    def test_only_with_the_setting(self, monkeypatch, setting, expected):
+        assert self._run(monkeypatch, setting) == expected
+
+    def test_it_presses_escape_then_the_close_button_with_the_mouse(self):
+        claimer, done = EpicGamesClaimer(), []
+
+        async def key(k, code, number, text="", modifiers=0):
+            done.append(("key", k))
+
+        async def click(finder, label, allow_script=False, tries=1):
+            done.append(("click", label, allow_script))
+            return True
+
+        async def nothing(*_a):
+            return None
+        claimer._press_key, claimer._cdp_click_found, claimer.sleep = key, click, nothing
+        asyncio.run(claimer._close_unsolved_puzzle("Strange Antiquities"))
+        assert done == [("key", "Escape"), ("click", "checkout close", False)]
+
+    def test_the_close_button_is_looked_for_around_the_purchase_frame(self):
+        from src.stores.epic import CHECKOUT_CLOSE_FINDER
+        assert "/purchase/" in CHECKOUT_CLOSE_FINDER and "aria-label" in CHECKOUT_CLOSE_FINDER and "getBoundingClientRect" in CHECKOUT_CLOSE_FINDER

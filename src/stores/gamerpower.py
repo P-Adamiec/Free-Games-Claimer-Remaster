@@ -16,9 +16,9 @@ import nodriver as uc
 
 from sqlalchemy import select
 
-from src.core.claimer import (BaseClaimer, OTP_KEY_ATTEMPTS, RECHECK_DAYS, mark_page_checked, mask_account, older_than,
-                              row_extra)
-from src.core.redact import hide_account
+from src.core.claimer import (BaseClaimer, OTP_KEY_ATTEMPTS, RECHECK_DAYS, account_key, mark_page_checked, mask_account,
+                              older_than, row_extra)
+from src.core.redact import hide, hide_account, mask_code
 from src.core.config import cfg
 from src.core.database import async_session, ClaimedGame, get_or_create
 from src.core.run_state import NO_ANSWER, needs_you, waits_for_nobody
@@ -284,24 +284,90 @@ IG_CAPTCHA_UNSOLVED_JS = """
             answer = box.querySelector('textarea.g-recaptcha-response, textarea[name="g-recaptcha-response"]');
         }
         if (answer && answer.value) return false;
-        frame.scrollIntoView({block: 'center'});
+        __SCROLL__
         return true;
     })()
 """
 
-# The page carries other submit buttons (the prompt's ×), so LOGIN is looked up beside the password.
-IG_SUBMIT_JS = """
-    (() => {
-        const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-        let scope = document.querySelector('[data-fgc-pass]');
-        for (let i = 0; i < 6 && scope; i++, scope = scope.parentElement) {
-            const b = [...scope.querySelectorAll('button, input[type="submit"]')].filter(vis)
-                .find(x => /^log ?in$/i.test((x.textContent || x.value || '').trim()));
-            if (b) { b.click(); return true; }
-        }
-        return false;
-    })()
-"""
+# LOGIN beside the password (the page has other submit buttons), by mouse: after a script click IndieGala sent the form back (15.12).
+IG_LOGIN_BUTTON = ("() => { const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };"
+                   " let scope = document.querySelector('[data-fgc-pass]');"
+                   " for (let i = 0; i < 6 && scope; i++, scope = scope.parentElement) {"
+                   " const b = [...scope.querySelectorAll('button, input[type=submit]')].filter(vis)"
+                   ".find(x => /^log ?in$/i.test((x.textContent || x.value || '').trim())); if (b) return b; } return null; }")
+# What the login page says after LOGIN, for the log when the sign-in did not take.
+IG_LOGIN_SAYS_JS = r"""JSON.stringify((() => {
+    const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    return { url: location.pathname, form: !!document.querySelector('input[type="password"]'),
+             messages: [...document.querySelectorAll('[class*="error" i], [class*="alert" i], [class*="message" i], .help-block')]
+                 .filter(vis).map(e => (e.innerText || '').trim()).filter(Boolean).slice(0, 5).map(t => t.slice(0, 160)),
+             codes: ((document.body?.innerText || '').match(/\[e\d{3}\][^\n]{0,80}/g) || []).slice(0, 3) };
+})())"""
+# IndieGala's wheel of fortune (#117, its scripts.js 15.12): "Wheel of Fortune ready!" in the account menu, Spin, then a prize card.
+IG_HOME = "https://www.indiegala.com/"
+IG_WHEEL_JS = r"""JSON.stringify((() => {
+    const shown = e => !!e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+    const popup = document.querySelector('.popup-time-prize');
+    const results = document.querySelector('.fortune-wheel-results');
+    const spin = document.querySelector('.popup-time-prize .fortune-wheel-outer button');
+    return {
+        menu: !!document.querySelector('.menu-fortune-wheel'),
+        ready: !!document.querySelector('.menu-fortune-wheel a'),
+        open: !!popup && !popup.classList.contains('display-none-important'),
+        spin: shown(spin) && !spin.classList.contains('disabled'),
+        result: !!results && !results.classList.contains('display-none'),
+        prize: (results?.querySelector('h4 span:last-child')?.textContent || '').trim(),
+        text: (results?.querySelector('p')?.innerText || '').trim().slice(0, 300),
+    };
+})())"""
+IG_USER_MENU = "() => document.querySelector('#main-menu-user .main-menu-link-small')"
+IG_WHEEL_OPEN = "() => [...document.querySelectorAll('.menu-fortune-wheel a')].find(a => a.getClientRects().length)"
+IG_WHEEL_SPIN = ("() => [...document.querySelectorAll('.popup-time-prize .fortune-wheel-outer button')]"
+                 ".find(b => b.getClientRects().length && !b.classList.contains('disabled'))")
+IG_WHEEL_CLOSE = ("() => [...document.querySelectorAll('.fortune-wheel-results button')]"
+                  ".find(b => b.getClientRects().length && !b.classList.contains('disabled'))")
+WHEEL_ID = "fortune-wheel"
+# One visit a day is enough: a spin is daily, and the side stores' browser is not started for nothing.
+WHEEL_AGAIN = timedelta(hours=20)
+# A prize card could carry a key; only its first characters reach the log and the summary.
+_KEY_LIKE = re.compile(r"\b[A-Z0-9]{4,6}(?:-[A-Z0-9]{4,6}){2,}\b")
+
+
+def login_rejected(says) -> bool:
+    """True when IndieGala's login page says the e-mail or password is wrong ("[e1110] Invalid username or password", live 15.12)."""
+    if not isinstance(says, dict):
+        return False
+    text = " ".join(str(t) for t in (says.get("messages") or []) + (says.get("codes") or []))
+    return bool(re.search(r"invalid username or password|\be1110\b", text, re.I))
+
+
+def wheel_state(state: dict | None) -> str:
+    """result, spin, ready, spent or unknown, from what IndieGala's wheel and account menu show."""
+    state = state if isinstance(state, dict) else {}
+    if state.get("result") is True and state.get("prize"):
+        return "result"
+    # Spin only with the account menu's "Wheel of Fortune ready!": the free daily spin, never one that could cost (15.12).
+    if state.get("open") is True and state.get("spin") is True and state.get("ready") is True:
+        return "spin"
+    if state.get("ready") is True:
+        return "ready"
+    return "spent" if state.get("menu") is True else "unknown"
+
+
+def wheel_prize(state: dict | None) -> str:
+    """The prize as the card's heading names it, such as "10 GalaSilver"."""
+    state = state if isinstance(state, dict) else {}
+    return str(state.get("prize") or "").strip()
+
+
+def wheel_due(checked, now: datetime) -> bool:
+    """True unless the wheel was spun or seen spent less than WHEEL_AGAIN ago."""
+    try:
+        when = datetime.fromisoformat(str(checked))
+    except (TypeError, ValueError):
+        return True
+    when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    return now - when >= WHEEL_AGAIN
 
 
 def indiegala_game_id(url: str) -> str:
@@ -442,24 +508,15 @@ FAN_CHECKOUT_STATE_JS = """
     })()
 """.replace("__PAY__", _FAN_PAY_FIND)
 
-# Each marks the one visible control for nodriver's click: the giveaway button, the cart's upsell link, the pay button.
-_FAN_MARK = """
-    (() => {
-        document.querySelectorAll('[data-fgc-fan]').forEach(e => e.removeAttribute('data-fgc-fan'));
-        const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-        const el = __FIND__;
-        if (!el || el.disabled) return false;
-        el.setAttribute('data-fgc-fan', '1');
-        return true;
-    })()
-"""
+# Each finds the one visible control for a mouse click, writing nothing into the page (TODO 69): giveaway button, upsell link, pay button.
+_FAN_FINDER = "() => { const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; return __FIND__; }"
 # The same button class sits on every add-to-cart, so only the one in the giveaway's steps box counts.
-FAN_MARK_MAIN_JS = _FAN_MARK.replace(
+FAN_MAIN_FINDER = _FAN_FINDER.replace(
     "__FIND__", "[...document.querySelectorAll('.GiveawaySteps__steps__action button')].find(vis)")
-FAN_MARK_PROCEED_JS = _FAN_MARK.replace(
+FAN_PROCEED_FINDER = _FAN_FINDER.replace(
     "__FIND__", "[...document.querySelectorAll('a')].filter(vis)"
     ".find(x => /^proceed to checkout$/i.test((x.innerText || '').trim()))")
-FAN_MARK_PAY_JS = _FAN_MARK.replace("__FIND__", _FAN_PAY_FIND)
+FAN_PAY_FINDER = _FAN_FINDER.replace("__FIND__", _FAN_PAY_FIND)
 
 # Where you connect Steam to Fanatical once; the bot never does it for you.
 FAN_LINKED_ACCOUNTS_URL = "https://www.fanatical.com/en/account/linked-accounts"
@@ -585,6 +642,10 @@ ITCH_BUNDLE_PATH = re.compile(r"^/b/(\d+)(?:/|$)")
 ITCH_GET_BUNDLE = "() => [...document.querySelectorAll('button.buy_bundle_btn')].find(b => b.getClientRects().length)"
 ITCH_NO_THANKS = r"""() => [...document.querySelectorAll('.lightbox .direct_download_btn')]
     .find(b => b.getClientRects().length && /no thanks/i.test(b.innerText || ''))"""
+# The bundle's own script carries its end, the same in every language: init_Bundle(..., {"end_date":"2026-11-21 23:00:00"}) (#107).
+ITCH_BUNDLE_END_JS = r"""(() => { for (const s of document.querySelectorAll('script')) {
+    const m = /init_Bundle\([^]*?"end_date":"([0-9: -]+)"/.exec(s.textContent || ''); if (m) return m[1]; } return ''; })()"""
+ITCH_ENDED = "skipped:ended"
 # Only counted, never pressed: a bundle's download page may list one per game, and none of them is the bundle.
 ITCH_CLAIM_CONTROLS = r"""[...document.querySelectorAll('a, button')]
     .filter(x => !x.querySelector('a, button') && /^claim( game)?$/i.test((x.textContent || '').replace(/\s+/g, ' ').trim()))
@@ -597,6 +658,15 @@ def itch_bundle_number(url: str) -> str:
         return ""
     found = ITCH_BUNDLE_PATH.match(urlparse(str(url)).path)
     return found.group(1) if found else ""
+
+
+def bundle_ended(end_date, now: datetime | None = None) -> bool:
+    """True when an itch.io bundle's end date (UTC, "2026-11-21 23:00:00") has passed; False when it cannot be read."""
+    try:
+        end = datetime.strptime(str(end_date or "").strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return (now or datetime.now(timezone.utc)) >= end
 
 
 def download_only_status(first_time: bool) -> str:
@@ -628,6 +698,10 @@ def needs_otp(state: dict) -> bool:
 def login_help_message(label: str, code_screen: bool, tried_backup: bool = False) -> str:
     """What to tell the user when a side store will not sign in on its own."""
     if not code_screen:
+        if label == "IndieGala":
+            # IndieGala unticks its captcha whenever a field changes (15.12), so the order matters.
+            return ("IndieGala did not accept the automated sign-in. Open the browser, type the password first, "
+                    "then tick \"I'm not a robot\" and press LOGIN.")
         return f"{label} did not accept the automated sign-in. Open the browser and finish it."
 
     lines = [f"{label} is asking for your authenticator code. Open the browser and type it."]
@@ -823,6 +897,9 @@ class GamerPowerClaimer(BaseClaimer):
         self._itch_session_ok = False
         self._itch_unreachable = False
         self._ig_session_noted = False
+        # IndieGala turned the e-mail or password down in this run; the same pair is not sent again.
+        self._ig_rejected = False
+        self._ig_captcha_scrolled = False
         self._fan_session_noted = False
         # Why the last key reveal gave no key ("email" when Fanatical e-mailed a code), for the later look.
         self._fan_reveal_said = ""
@@ -841,7 +918,8 @@ class GamerPowerClaimer(BaseClaimer):
                         (logger.debug if game.get("remembered") else logger.info)(
                             "⏭️ [GamerPower] '%s' → %s, not part of this run, skipping", game.get("title", "Unknown"), label)
             keys_due = await self._fanatical_keys_due() if self._side_store_selected("fanatical") and not cfg.dryrun else []
-            if not work and not keys_due:
+            wheel = self._side_store_selected("indiegala") and not waits_for_nobody("indiegala") and await self._wheel_due()
+            if not work and not keys_due and not wheel:
                 return
 
             # One browser for all of them: these sites are claimed page by page, not in batches.
@@ -853,12 +931,14 @@ class GamerPowerClaimer(BaseClaimer):
                     logger.info("⏭️ [GamerPower] '%s' → %s is waiting for you, skipping",
                                 game.get("title", "Unknown"), self._side_store(store)[0])
                     # Its earlier prompt was a sign-in or a captcha, so the reason stays plain.
-                    needs_you(store, 1, "giveaway", why=NO_ANSWER)
+                    needs_you(store, 1, "giveaway", why=NO_ANSWER, names=[game.get("title", "")])
                     continue
                 await self._process_side_store(store, game)
             # A key Fanatical did not show at the claim is read from your orders, so Steam can still activate it.
             if keys_due and not waits_for_nobody("fanatical"):
                 await self._fanatical_collect_keys(keys_due)
+            if wheel and not waits_for_nobody("indiegala"):
+                await self._indiegala_wheel()
         except Exception as exc:
             logger.exception("Fatal error in GamerPower")
             if cfg.notify_errors:
@@ -866,6 +946,12 @@ class GamerPowerClaimer(BaseClaimer):
         finally:
             # Summary notifications deferred to main.py
             await self.close_browser()
+
+    def screenshot_label(self, name: str) -> str:
+        """The side site a screenshot shows, so its notification names IndieGala rather than GamerPower (15.12)."""
+        parts = name.lower().split("_")
+        key = parts[1] if parts[0] == "challenge" and len(parts) > 1 else parts[0]
+        return next((label for label, site in SIDE_STORE_KEYS.items() if site == key), self.store_name)
 
     @staticmethod
     def _side_store_selected(target_store: str) -> bool:
@@ -1292,18 +1378,10 @@ class GamerPowerClaimer(BaseClaimer):
         steps = (await self._fanatical_giveaway())["steps"]
         return bool(steps) and all(step.get("done") for step in steps)
 
-    async def _fanatical_click(self, mark_js: str, what: str) -> bool:
-        """nodriver's click on the one control `mark_js` tags, False when the page offers none."""
+    async def _fanatical_click(self, finder: str, what: str) -> bool:
+        """A mouse click on the one control `finder` picks, False when the page offers none or it cannot be clicked."""
         try:
-            if not await self.page.evaluate(mark_js):
-                logger.debug("[Fanatical] No %s on the page.", what)
-                return False
-            button = await self.page.select("[data-fgc-fan]", timeout=8)
-            await button.scroll_into_view()
-            await self.sleep(0.8)
-            await button.click()
-            logger.debug("[Fanatical] Clicked %s.", what)
-            return True
+            return await self._click_like_a_hand(finder, f"Fanatical: {what}")
         except Exception as e:
             logger.debug("[Fanatical] Could not click %s: %s", what, e)
             return False
@@ -1335,7 +1413,7 @@ class GamerPowerClaimer(BaseClaimer):
                 # The site's button toggles the consent, so a second click would take it back.
                 if not ticked:
                     logger.info("[Fanatical] '%s' asks for the e-mail newsletter, subscribing.", title)
-                    ticked = await self._fanatical_click(FAN_MARK_MAIN_JS, "newsletter step")
+                    ticked = await self._fanatical_click(FAN_MAIN_FINDER, "newsletter step")
                 await self.sleep(2)
                 continue
             # A Steam wishlist or a partner link: only you can do those.
@@ -1401,9 +1479,9 @@ class GamerPowerClaimer(BaseClaimer):
                 continue
             # Paying needs this very read to show the total as zero, an earlier read is not enough.
             if state.get("pay") and not state.get("payDisabled") and total_text is not None:
-                paid = moved = await self._fanatical_click(FAN_MARK_PAY_JS, state["pay"])
+                paid = moved = await self._fanatical_click(FAN_PAY_FINDER, state["pay"])
             elif state.get("proceed"):
-                moved = await self._fanatical_click(FAN_MARK_PROCEED_JS, "Proceed to checkout") or moved
+                moved = await self._fanatical_click(FAN_PROCEED_FINDER, "Proceed to checkout") or moved
         if cart_seen:
             logger.debug("[Fanatical] The checkout stayed in the cart: total %r, header %r, button %r (disabled %s), "
                          "proceed link %s.", last.get("total"), last.get("navTotal"), last.get("pay"),
@@ -1508,12 +1586,16 @@ class GamerPowerClaimer(BaseClaimer):
             await session.commit()
         return first_time
 
-    async def _itch_recently_download_only(self, game_id: str) -> bool:
-        """True for a giveaway that was a download only when its page was read lately, so it is not opened again yet."""
+    async def _itch_row(self, game_id: str):
+        """This itch.io find's row for this account, None when no run stored it."""
         async with async_session() as session:
-            row = (await session.execute(select(ClaimedGame).where(
+            return (await session.execute(select(ClaimedGame).where(
                 ClaimedGame.store == "itchio", ClaimedGame.user == self.user,
                 ClaimedGame.game_id == game_id))).scalars().first()
+
+    async def _itch_recently_download_only(self, game_id: str) -> bool:
+        """True for a giveaway that was a download only when its page was read lately, so it is not opened again yet."""
+        row = await self._itch_row(game_id)
         if row is None or row.status != "skipped:download-only":
             return False
         checked = row_extra(row).get("page_checked")
@@ -1522,9 +1604,22 @@ class GamerPowerClaimer(BaseClaimer):
         logger.debug("[Itch.io] '%s' was a download only when read %s, not opened again yet.", row.title, checked)
         return True
 
+    async def _itch_known_ended(self, game_id: str) -> bool:
+        """True for a bundle already seen ended, which is never opened or reported again."""
+        row = await self._itch_row(game_id)
+        if row is None or row.status != ITCH_ENDED:
+            return False
+        logger.debug("[Itch.io] '%s' has ended, not opened again.", row.title)
+        return True
+
     async def _itch_claim_bundle(self, title: str) -> str:
-        """Walk a free bundle's own path: Get the Bundle, then "No thanks". Returns "download-only", "not-free" or "blocked"."""
+        """Walk a free bundle's own path: Get the Bundle, then "No thanks". Returns "download-only", "not-free", "ended" or "blocked"."""
         if not await self._click_like_a_hand(ITCH_GET_BUNDLE, "Get the Bundle"):
+            # Ended only with both signs, so a bundle whose end date reads early is not dropped while it still runs.
+            end_date = await self.page.evaluate(ITCH_BUNDLE_END_JS)
+            if bundle_ended(end_date):
+                logger.debug("[Itch.io] '%s' has no Get the Bundle button and ended %s UTC.", title, end_date)
+                return "ended"
             logger.warning("[Itch.io] '%s' has no Get the Bundle button on its page.", title)
             logger.debug("[Itch.io] Bundle page without the button: %s", await self._page_brief())
             return "blocked"
@@ -1780,7 +1875,7 @@ class GamerPowerClaimer(BaseClaimer):
                 return
 
             # The claim only puts the game in the cart; the free order behind it is made at checkout.
-            if not await self._fanatical_click(FAN_MARK_MAIN_JS, "Claim button"):
+            if not await self._fanatical_click(FAN_MAIN_FINDER, "Claim button"):
                 logger.warning("[Fanatical] '%s' offers no claim button.", title)
                 notify_game["status"] = "failed:claim"
                 await self.take_screenshot(f"fanatical_fail_{filenamify(title)}")
@@ -1979,6 +2074,8 @@ class GamerPowerClaimer(BaseClaimer):
         # Every bundle page starts with /b/, so a bundle is known by its number, not by itch_game_id().
         game_id = f"itch.io/b/{bundle}" if bundle else (itch_game_id(url) or giveaway_url)
 
+        if await self._itch_known_ended(game_id):
+            return
         if await self._itch_recently_download_only(game_id):
             self.notify_games.append({"title": f"{title} (Itch.io)", "url": url, "status": "skipped:download-only"})
             return
@@ -2019,6 +2116,11 @@ class GamerPowerClaimer(BaseClaimer):
                 return
 
             walked = await (self._itch_claim_bundle(title) if bundle else self._itch_run_claim(title))
+            if walked == "ended":
+                logger.info("[Itch.io] '%s' has ended on itch.io, skipping it for good.", title)
+                await self._remember_itchio(game_id, title, url, ITCH_ENDED)
+                self.notify_games.remove(notify_game)
+                return
             if walked == "not-free":
                 # GamerPower keeps listing a sale after it drops below 100%, that is no news for you.
                 logger.info("[Itch.io] '%s' is not free on itch.io right now, skipping.", title)
@@ -2068,14 +2170,19 @@ class GamerPowerClaimer(BaseClaimer):
         if not await self.page.evaluate(IG_MARK_FIELDS_JS):
             logger.debug("[IndieGala] The login page did not offer both fields.")
             return
-        for selector, value in (("[data-fgc-mail]", email), ("[data-fgc-pass]", password)):
-            field = await self.page.select(selector, timeout=8)
-            if not field:
+        for selector, value, label in (("[data-fgc-mail]", email, "e-mail"), ("[data-fgc-pass]", password, "password")):
+            if not await self._fill_field(selector, value, f"IndieGala: {label}"):
+                logger.debug("[IndieGala] The %s field did not keep what was typed.", label)
                 return
-            await field.click()
-            await self.sleep(0.4)
-            await field.send_keys(value)
-            await self.sleep(0.6)
+            await self.sleep(random.uniform(0.4, 0.9))
+        # Only whether each field holds exactly the setting reaches the log, never the values (e1110 on 15.12).
+        try:
+            same = json.loads(await self.page.evaluate(
+                f"JSON.stringify([document.querySelector('[data-fgc-mail]')?.value === {json.dumps(email)},"
+                f" document.querySelector('[data-fgc-pass]')?.value === {json.dumps(password)}])"))
+            logger.debug("[IndieGala] Typed fields match the settings: e-mail %s, password %s.", *same)
+        except Exception as e:
+            logger.debug("[IndieGala] Could not compare the typed fields: %s", e)
         # Without a ticked box IndieGala answers "[e030] Please answer the captcha" and signs nobody in.
         if await self._ig_captcha_unsolved():
             logger.info("[IndieGala] The login page asks for its captcha, handing it to you.")
@@ -2083,17 +2190,39 @@ class GamerPowerClaimer(BaseClaimer):
                                                   present_fn=self._ig_captcha_unsolved):
                 return
         try:
-            if not await self.page.evaluate(IG_SUBMIT_JS):
-                logger.debug("[IndieGala] No LOGIN button beside the password field.")
+            # The captcha box folds away for a moment after the tick and covers LOGIN while it does (live 15.12).
+            for attempt in range(3):
+                if attempt:
+                    await self.sleep(random.uniform(1.5, 2.5))
+                if await self._click_like_a_hand(IG_LOGIN_BUTTON, "IndieGala: LOGIN"):
+                    break
+            else:
+                logger.debug("[IndieGala] LOGIN beside the password field could not be pressed.")
         except Exception as e:
             # You may have pressed LOGIN yourself after ticking the box, and the page is already leaving.
             logger.debug("[IndieGala] LOGIN not pressed, the page was navigating: %s", e)
         await self.sleep(6)
+        if not await self._ig_logged_in():
+            try:
+                raw = await self.page.evaluate(IG_LOGIN_SAYS_JS)
+                says = json.loads(raw) if isinstance(raw, str) else {}
+            except Exception as e:
+                says = {"unreadable": str(e)}
+            logger.debug("[IndieGala] Not signed in after LOGIN; the page says: %s", says)
+            await self.take_screenshot("indiegala_login_after")
+            if login_rejected(says):
+                # A second try with the same pair only adds a failed sign-in to the account.
+                self._ig_rejected = True
+                logger.error("[IndieGala] IndieGala turned the e-mail or password down, check INDIEGALA_EMAIL and INDIEGALA_PASSWORD.")
 
     async def _ig_captcha_unsolved(self) -> bool:
         """True while the login page's reCAPTCHA box is shown and not yet ticked."""
+        # Brought into view on the first look only: scrolling on every look moved the picture puzzle away (15.12).
+        scroll = "" if self._ig_captcha_scrolled else "frame.scrollIntoView({block: 'center'});"
         try:
-            return bool(await self.page.evaluate(IG_CAPTCHA_UNSOLVED_JS))
+            unsolved = bool(await self.page.evaluate(IG_CAPTCHA_UNSOLVED_JS.replace("__SCROLL__", scroll)))
+            self._ig_captcha_scrolled = self._ig_captcha_scrolled or unsolved
+            return unsolved
         except Exception as e:
             logger.debug("[IndieGala] Captcha check failed: %s", e)
             return False
@@ -2127,6 +2256,168 @@ class GamerPowerClaimer(BaseClaimer):
         else:
             logger.debug("[IndieGala] Signed in until %s.", until.strftime("%Y-%m-%d %H:%M UTC"))
 
+    async def _ig_sign_in(self, url: str, item: str = "giveaway") -> bool:
+        """Sign in to IndieGala when the page shows you signed out, then come back to `url`; False when it did not work."""
+        # One check decides, so detection and confirmation cannot drift apart (issue #47).
+        if await self._ig_logged_in():
+            return True
+        email, password = cfg.indiegala_email, cfg.indiegala_password
+        if not (email and password):
+            logger.warning("[IndieGala] No credentials set (INDIEGALA_EMAIL/PASSWORD). Waiting for VNC...")
+            if not await self._wait_for_vnc_login(
+                    self._ig_logged_in, custom_msg=self._no_credentials_notice("IndieGala", "INDIEGALA"), store_key="indiegala"):
+                return False
+        else:
+            if self._ig_rejected:
+                logger.debug("[IndieGala] The e-mail or password was turned down earlier in this run, not sent again.")
+                return False
+            logger.info("[IndieGala] Logging in as %s…", mask_account(email))
+            await self._indiegala_login(email, password)
+            if self._ig_rejected or not await self._confirm_side_login(
+                    "IndieGala", self._ig_logged_in, credentials=(email, password), item=item):
+                return False
+            self._log_side_signed_in("IndieGala", email)
+        await self.page.get(url)
+        await self.sleep(4)
+        return True
+
+    async def _wheel_row(self):
+        """The wheel's database row for this IndieGala account, None before its first visit."""
+        async with async_session() as session:
+            return (await session.execute(select(ClaimedGame).where(
+                ClaimedGame.store == "indiegala", ClaimedGame.user == account_key(cfg.indiegala_email, self.user),
+                ClaimedGame.game_id == WHEEL_ID))).scalars().first()
+
+    async def _wheel_due(self) -> bool:
+        """True when the wheel was not spun or seen spent in the last WHEEL_AGAIN."""
+        row = await self._wheel_row()
+        due = row is None or wheel_due(row_extra(row).get("checked"), datetime.now(timezone.utc))
+        logger.debug("[IndieGala] Wheel of fortune %s.", "due" if due else "looked at lately, not this run")
+        return due
+
+    async def _remember_wheel(self, status: str, prize: str) -> None:
+        """Note when the wheel was spun or seen spent, and what it gave."""
+        async with async_session() as session:
+            obj, _ = await get_or_create(session, store="indiegala", user=account_key(cfg.indiegala_email, self.user),
+                                         game_id=WHEEL_ID, title="IndieGala wheel of fortune", url=IG_HOME, status=status)
+            extra = row_extra(obj)
+            extra["checked"] = datetime.now(timezone.utc).isoformat()
+            if prize:
+                extra["prize"] = prize
+            obj.status, obj.extra = status, json.dumps(extra)
+            await session.commit()
+
+    async def _wheel_read(self) -> dict:
+        """IndieGala's wheel and account menu as IG_WHEEL_JS reads them, {} when the page cannot be read."""
+        try:
+            raw = await self.page.evaluate(IG_WHEEL_JS)
+            state = json.loads(raw) if isinstance(raw, str) else {}
+        except Exception as e:
+            logger.debug("[IndieGala] Could not read the wheel: %s", e)
+            return {}
+        state = state if isinstance(state, dict) else {}
+        # A key on the prize card stays whole in your notification and is cut in every log line.
+        for key in _KEY_LIKE.findall(f"{state.get('prize') or ''} {state.get('text') or ''}"):
+            hide(key, mask_code(key))
+        return state
+
+    async def _wheel_settled(self) -> dict:
+        """The wheel read a few times while the account menu, drawn by script, is still coming."""
+        state = {}
+        for read in range(4):
+            if read:
+                await self.sleep(2)
+            state = await self._wheel_read()
+            if state.get("menu") or state.get("open"):
+                break
+        return state
+
+    def _wheel_report(self, status: str, prize: str = "") -> None:
+        """One summary line for the wheel, unless IndieGala's notifications are silenced."""
+        if cfg.store_notify_enabled("indiegala"):
+            title = f"Wheel of fortune: {prize} (IndieGala)" if prize else "Wheel of fortune (IndieGala)"
+            self.notify_games.append({"title": title, "url": IG_HOME, "status": status})
+
+    async def _indiegala_wheel(self) -> None:
+        """IndieGala's daily wheel of fortune (#117), spun with the mouse when a spin is left; the prize is only reported."""
+        try:
+            await self.page.get(IG_HOME)
+            await self.sleep(random.uniform(6, 9))
+            if not await self._ig_sign_in(IG_HOME, item="wheel of fortune spin"):
+                # A turned-down password needs you, so the summary says so even on a run with only the wheel.
+                if self._ig_rejected:
+                    self._wheel_report("failed:login")
+                # One sign-in prompt a day for the wheel at most, not one every run.
+                if not cfg.dryrun:
+                    await self._remember_wheel("skipped", "")
+                return
+            state = await self._wheel_settled()
+            logger.debug("[IndieGala] Wheel of fortune on the home page: %s", state)
+            if wheel_state(state) == "ready":
+                # The menu item sits in the account menu, which opens under the mouse like for a person.
+                box = await self._read_box(self.page.evaluate, IG_USER_MENU)
+                logger.debug("[IndieGala] Account menu for the wheel: %s", box)
+                if "x" in box:
+                    await self._move_mouse(round(box["x"]), round(box["y"]))
+                    await self.sleep(random.uniform(1, 2))
+                if await self._click_like_a_hand(IG_WHEEL_OPEN, "IndieGala: Wheel of Fortune ready!"):
+                    await self.sleep(random.uniform(2, 3.5))
+                state = await self._wheel_read()
+                logger.debug("[IndieGala] Wheel of fortune after opening it: %s", state)
+            kind = wheel_state(state)
+            if kind == "spent":
+                logger.info("[IndieGala] The wheel of fortune has no spin left today.")
+                if not cfg.dryrun:
+                    await self._remember_wheel("existed", "")
+                return
+            if kind == "unknown" and await self._ig_logged_in():
+                # Signed in but no wheel in the account menu: IndieGala offers none to this account now.
+                logger.info("[IndieGala] Your account menu shows no wheel of fortune, looking again tomorrow.")
+                if not cfg.dryrun:
+                    await self._remember_wheel("skipped", "")
+                return
+            if kind != "spin":
+                logger.warning("[IndieGala] The wheel of fortune could not be opened (%s), trying again next run.", kind)
+                await self.take_screenshot("indiegala_wheel")
+                self._wheel_report("failed")
+                return
+            if cfg.dryrun:
+                logger.info("DRYRUN – skipped spinning IndieGala's wheel of fortune.")
+                self._wheel_report("available (dry run)")
+                return
+            if not await self._click_like_a_hand(IG_WHEEL_SPIN, "IndieGala: Spin"):
+                logger.warning("[IndieGala] Could not press Spin on the wheel of fortune, trying again next run.")
+                await self.take_screenshot("indiegala_wheel")
+                self._wheel_report("failed")
+                return
+            # The wheel turns for 5 s, the prize blinks 1.5 s, then the card names it.
+            for read in range(1, 6):
+                await self.sleep(random.uniform(3, 4))
+                state = await self._wheel_read()
+                logger.debug("[IndieGala] Wheel of fortune after Spin (read %d): %s", read, state)
+                if wheel_state(state) == "result":
+                    prize = wheel_prize(state)
+                    if await self._click_like_a_hand(IG_WHEEL_CLOSE, "IndieGala: Close"):
+                        await self.sleep(random.uniform(1, 2))
+                    # The card is drawn from data already on the page, whatever IndieGala answered: a fresh page decides.
+                    await self.page.get(IG_HOME)
+                    await self.sleep(random.uniform(6, 9))
+                    after = await self._wheel_settled()
+                    logger.debug("[IndieGala] Wheel of fortune after a fresh load: %s", after)
+                    if wheel_state(after) != "spent":
+                        logger.warning("[IndieGala] The wheel showed '%s', but IndieGala still offers a spin; the next run looks again.", prize)
+                        self._wheel_report("failed:unconfirmed", prize)
+                        return
+                    logger.info("✓ [IndieGala] Wheel of fortune: %s", prize)
+                    await self._remember_wheel("claimed", prize)
+                    self._wheel_report("claimed", prize)
+                    return
+            logger.warning("[IndieGala] Spin was pressed, but no prize card came; the next run looks again.")
+            await self.take_screenshot("indiegala_wheel")
+            self._wheel_report("failed:unconfirmed")
+        except Exception:
+            logger.exception("[IndieGala] Error at the wheel of fortune")
+
     async def _remember_indiegala(self, game_id: str, title: str, url: str, status: str) -> None:
         """Store an IndieGala outcome under IndieGala's own slug."""
         async with async_session() as session:
@@ -2154,29 +2445,11 @@ class GamerPowerClaimer(BaseClaimer):
                 await self.page.get(url)
                 await self.sleep(4)
 
-            # Check if login needed
-            # One check decides, so detection and confirmation cannot drift apart (issue #47).
-            if not await self._ig_logged_in():
-                email = cfg.indiegala_email
-                password = cfg.indiegala_password
-                if email and password:
-                    logger.info("[IndieGala] Logging in as %s…", mask_account(email))
-                    await self._indiegala_login(email, password)
-
-                    if not await self._confirm_side_login("IndieGala", self._ig_logged_in,
-                                                          credentials=(email, password)):
-                        return
-                    self._log_side_signed_in("IndieGala", email)
-
-                    # Navigate back to game page
-                    await self.page.get(url)
-                    await self.sleep(4)
-                else:
-                    logger.warning("[IndieGala] No credentials set (INDIEGALA_EMAIL/PASSWORD). Waiting for VNC...")
-                    if not await self._wait_for_vnc_login(
-                            self._ig_logged_in, custom_msg=self._no_credentials_notice("IndieGala", "INDIEGALA"),
-                            store_key="indiegala"):
-                        return
+            if not await self._ig_sign_in(url):
+                # A turned-down password needs you, so its line is never hidden or quieted as a repeat.
+                if self._ig_rejected:
+                    notify_game["status"] = "failed:login"
+                return
 
             await self._ig_note_session()
             if not await self._clear_challenge("IndieGala"):

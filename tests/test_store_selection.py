@@ -47,7 +47,7 @@ class TestDefaultSelection:
         # Anything in the registry is either a default or a deliberate opt-in.
         # Fab and Unity hand out assets for game developers, not games, so they run only when named.
         # Microsoft Rewards runs against Microsoft's terms, at the user's own risk, so only when named.
-        opt_in = {"unity", "fab", "msrewards"}
+        opt_in = {"unity", "fab", "msrewards", "nintendo"}
         missing = sorted(set(_registry_keys()) - set(_default_stores()) - opt_in)
         assert not missing, (
             f"{missing} exist in ALL_CLAIMERS but run neither by default nor as a known opt-in. "
@@ -58,7 +58,7 @@ class TestDefaultSelection:
     def test_each_expected_store_is_present(self, store):
         assert store in _default_stores()
 
-    @pytest.mark.parametrize("store", ["fab", "unity", "msrewards"])
+    @pytest.mark.parametrize("store", ["fab", "unity", "msrewards", "nintendo"])
     def test_the_asset_stores_are_opt_in(self, store):
         assert store not in _default_stores()
 

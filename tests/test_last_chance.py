@@ -74,7 +74,9 @@ def _epic_checkout(monkeypatch, ends):
     stub = type("Stub", (), {"_meeting": False, "_with_you": False, "_claiming_url": "https://store.epicgames.com/p/galaxy-kart", "_seen_at_prompt": None, "_book": EpicGamesClaimer._book, "store_name": "epic", "_checkout_challenge_reason": staticmethod(reason),
                              "_checkout_challenge_present": staticmethod(reason), "_wait_out_challenge": staticmethod(wait_out)})()
     stub._checkout_asked, stub._checkout_puzzles, stub._checkout_stuck, stub._ends_now = set(), set(), set(), ends
-    stub._checkout_handed = {}
+    stub._checkout_handed, stub._puzzle_streak = {}, False
+    stub._asks_now = EpicGamesClaimer._asks_now.__get__(stub)
+    stub._checkout_solved, stub._came_since_prompt = set(), EpicGamesClaimer._came_since_prompt.__get__(stub)
     asyncio.run(EpicGamesClaimer._clear_checkout_challenge(stub, "Galaxy Kart (Android)"))
     return waited
 
@@ -111,7 +113,7 @@ def test_the_stop_after_a_puzzle_spares_a_game_on_its_last_run():
     root = Path(__file__).resolve().parent.parent / "src" / "stores"
     epic = (root / "epic.py").read_text(encoding="utf-8")
     assert "last_chance = ends_before_next_run(self._ends_now)" in epic
-    assert "if self._checkout_puzzles and not cfg.eg_captcha_ask and not last_chance:" in epic
+    assert "if self._checkout_puzzles and not self._asks_now() and not last_chance:" in epic
     assert "if self._checkout_puzzle and not cfg.eg_captcha_ask and not ends_before_next_run(ends):" in \
         (root / "epic_fab.py").read_text(encoding="utf-8")
     # After nobody answered, a single run (RUN_ONCE, Ofelia, cron) holds even a known end: it cannot tell a last run.

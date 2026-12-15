@@ -152,7 +152,7 @@ class TestWhatNeededYou:
 
     def test_it_says_the_store_by_its_name_and_what_waits(self):
         # "Epic Games: a captcha was not solved, so 3 games wait for the next run."
-        assert "_KEY_TO_DISPLAY.get(name" in self.AFTER and "describe_wait(why, count, item)" in self.AFTER
+        assert "_KEY_TO_DISPLAY.get(name" in self.AFTER and "describe_wait(why, count, item, [markdown_safe(n) for n in names.get((name, why, item), [])])" in self.AFTER
 
     def test_every_store_has_the_name_notifications_use(self):
         import main
@@ -182,3 +182,51 @@ class TestTheRunBannerNamesEverySite:
     def test_sites_go_through_their_display_names(self):
         banner = MAIN_PY.read_text(encoding="utf-8").split("Starting claiming run", 1)[1][:200]
         assert "_KEY_TO_DISPLAY.get(k, k) for k in sides" in banner
+
+
+class TestHidingEntriesByPattern:
+    """#114: NOTIFY_HIDE_PATTERN leaves out the summary entries it matches, one by one, and keeps the rest."""
+
+    UNKNOWN = {"title": "Unknown", "url": "https://store.epicgames.com/p/contractor-the-clean-up-part-ii-1b1b57", "status": "failed"}
+    CLAIMED = {"title": "Zi", "url": "https://store.epicgames.com/p/zi", "status": "claimed"}
+    CAPTCHA = {"title": "Unknown", "url": "https://store.epicgames.com/p/julai", "status": "failed:captcha"}
+    LOGIN = {"title": "Unknown", "url": "", "status": "login needed"}
+
+    def _summary(self, monkeypatch, pattern, games):
+        import main
+        monkeypatch.setattr(main.cfg, "notify_hide_pattern", pattern)
+        return main.summary_games({"store": "Epic Games", "games": games})
+
+    def test_the_example_from_the_issue_hides_only_that_entry(self, monkeypatch):
+        assert self._summary(monkeypatch, r"^\[Unknown\]", [self.UNKNOWN, self.CLAIMED]) == [self.CLAIMED]
+
+    def test_it_is_matched_against_the_entry_as_the_summary_shows_it(self):
+        import main
+        assert main.entry_text(self.UNKNOWN) == "[Unknown](https://store.epicgames.com/p/contractor-the-clean-up-part-ii-1b1b57): failed"
+        assert main.entry_text({}) == "[Unknown](): ?"
+        assert main.entry_text({"title": "", "url": "u", "status": "failed"}) == "[](u): failed"
+
+    @pytest.mark.parametrize("pattern", [r"contractor", r": failed$", r"(?i)^\[unknown\]", r"Zi|Unknown"])
+    def test_any_part_of_the_entry_can_be_matched(self, monkeypatch, pattern):
+        assert self.UNKNOWN not in self._summary(monkeypatch, pattern, [self.UNKNOWN])
+
+    def test_what_needs_you_always_shows(self, monkeypatch):
+        assert self._summary(monkeypatch, r"^\[Unknown\]", [self.UNKNOWN, self.CAPTCHA, self.LOGIN]) == [self.CAPTCHA, self.LOGIN]
+
+    @pytest.mark.parametrize("pattern", ["", "[Unknown", "(?P<x", "a{99999999999}", "(" * 5000 + ")" * 5000])
+    def test_an_empty_or_broken_pattern_hides_nothing(self, monkeypatch, pattern):
+        assert self._summary(monkeypatch, pattern, [self.UNKNOWN, self.CLAIMED]) == [self.UNKNOWN, self.CLAIMED]
+
+    def test_a_broken_pattern_is_named_at_startup(self, monkeypatch):
+        from src.core import config as config_module
+        monkeypatch.setenv("NOTIFY_HIDE_PATTERN", "[Unknown")
+        assert "NOTIFY_HIDE_PATTERN is not a valid regular expression, so no summary entry is hidden." in config_module.settings_warnings()
+        monkeypatch.setenv("NOTIFY_HIDE_PATTERN", "a{99999999999}")
+        assert any("NOTIFY_HIDE_PATTERN" in line for line in config_module.settings_warnings())
+        monkeypatch.setenv("NOTIFY_HIDE_PATTERN", r"^\[Unknown\]")
+        assert not any("NOTIFY_HIDE_PATTERN" in line for line in config_module.settings_warnings())
+
+    def test_the_other_switches_still_apply_first(self, monkeypatch):
+        import main
+        monkeypatch.setattr(main.cfg, "notify_claim_fails", False)
+        assert self._summary(monkeypatch, r"^\[Zi\]", [self.UNKNOWN, self.CLAIMED]) == []

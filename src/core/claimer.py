@@ -22,6 +22,7 @@ import math
 import random
 import re
 import time
+import warnings
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -30,7 +31,8 @@ import nodriver as uc
 import pyotp
 
 from src.core.browser_timezone import chrome_timezone
-from src.core.human_checks import record as record_check
+from src.core.human_checks import (CHECK_LEFT, CHECK_PASSED, CHECK_SOLVED, CHECK_UNANSWERED, record as record_check,
+                                   settle as settle_check)
 from src.core.config import cfg
 from src.core.display import (
     free_memory,
@@ -41,7 +43,7 @@ from src.core.display import (
     screen_state,
 )
 from src.core.redact import hide_account, mask_account
-from src.core.run_state import (CAPTCHA_UNSOLVED, lost_before_next_run, mark_answered,
+from src.core.run_state import (CAPTCHA_HELD, lost_before_next_run, mark_answered,
                                 mark_unanswered, needs_you, waits_for_nobody)
 
 logger = logging.getLogger("fgc.claimer")
@@ -259,15 +261,18 @@ JSON.stringify((() => {
     const x0 = Math.max(r.left, 1), x1 = Math.min(r.right, innerWidth - 1);
     const y0 = Math.max(r.top, 1), y1 = Math.min(r.bottom, innerHeight - 1);
     if (x1 <= x0 || y1 <= y0) return { reason: 'hidden' };
+    let over = '';
     for (let i = 0; i < 8; i++) {
         const x = Math.round(x0 + (x1 - x0) * (0.2 + Math.random() * 0.6));
         const y = Math.round(y0 + (y1 - y0) * (0.2 + Math.random() * 0.6));
         const hit = document.elementFromPoint(x, y);
+        over = hit ? hit.tagName + '.' + String(hit.className && hit.className.baseVal !== undefined ? hit.className.baseVal : hit.className).slice(0, 60) : 'nothing';
         const link = hit && hit.closest('a');
         if (hit && (hit === el || el.contains(hit)) && !(link && link !== el && el.contains(link)))
             return { x, y, key: el.tagName + '|' + (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
     }
-    return { reason: 'covered' };
+    // What lies over it goes to the debug log, so a cover can be told apart from a moving page.
+    return { reason: 'covered', over };
 })())
 """
 
@@ -289,6 +294,11 @@ def text_finder(text: str, tag: str = "button", exact: bool = False) -> str:
     want = json.dumps(text.strip().lower())
     return (TEXT_FINDER.replace("__TAG__", json.dumps(tag)).replace("__TEXT__", want)
             .replace("__INCLUDES__", "" if exact else f" || all.find(b => norm(b).includes({want}))"))
+
+
+def css_finder(selector: str) -> str:
+    """A finder for `_click_like_a_hand`: the first element matching a CSS selector."""
+    return f"() => document.querySelector({json.dumps(selector)})"
 
 
 # Shift and Control as the keys themselves, by their CDP modifier flag.
@@ -862,6 +872,10 @@ class BaseClaimer:
         p.mkdir(parents=True, exist_ok=True)
         return p.joinpath(*parts)
 
+    def screenshot_label(self, name: str) -> str:
+        """Who a screenshot's notification names: the store itself here."""
+        return self.store_name
+
     async def take_screenshot(self, name: str, failed: bool = True) -> Path | None:
         """Take a JPEG screenshot named with the date and time when DEBUG is on; DEBUG_SCREENSHOTS also sends it when it shows a failure."""
         if not self.page or not cfg.debug:
@@ -878,7 +892,7 @@ class BaseClaimer:
             self.logger.exception("Failed to save screenshot")
             return None
         if cfg.debug_screenshots and failed:
-            await self.notify(f"📸 {self.store_name}: `{p.name}`", screenshot_path=p)
+            await self.notify(f"📸 {self.screenshot_label(name)}: `{p.name}`", screenshot_path=p)
         return p
 
     # ------------------------------------------------------------------
@@ -1069,7 +1083,8 @@ class BaseClaimer:
 
         box = await self._bring_into_view(read, self.page.evaluate, self._page_wheel_point, finder, label)
         if "x" not in box:
-            self.logger.debug("'%s' not clicked with the mouse: %s.", label, box.get("reason", "missing"))
+            self.logger.debug("'%s' not clicked with the mouse: %s%s.", label, box.get("reason", "missing"),
+                              f" by {box['over']}" if box.get("over") else "")
             return False
         await self._human_click(box["x"], box["y"])
         self.logger.debug("Clicked '%s' with the mouse (%s).", label, box.get("key", ""))
@@ -1136,14 +1151,38 @@ class BaseClaimer:
         """Ctrl+A in the focused field, so what is typed next replaces its text."""
         await self._press_key("a", "KeyA", 65, modifiers=2, commands=["selectAll"])
 
+    async def _fill_field(self, selector: str, value: str, label: str) -> bool:
+        """Wait for a form field, click it with the mouse, type the value key by key and check the field kept it."""
+        # Sign-in forms are drawn by script a moment after the page loads.
+        for _ in range(10):
+            if await self.page.evaluate(f"!!document.querySelector({json.dumps(selector)})") is True:
+                break
+            await self.sleep(1)
+        for attempt in range(2):
+            if not await self._click_like_a_hand(css_finder(selector), label):
+                return False
+            await self.sleep(random.uniform(0.4, 1.0))
+            await self._select_all()
+            await self._type_like_a_hand(value)
+            await self.sleep(random.uniform(0.4, 0.9))
+            # Only the length is compared, and neither it nor the value reaches the log.
+            kept = await self.page.evaluate(f"(document.querySelector({json.dumps(selector)})?.value || '').length")
+            if kept == len(str(value)):
+                return True
+            self.logger.debug("'%s' lost what was typed (try %d).", label, attempt + 1)
+        return False
+
     async def _fresh_totp(self, secret: str, previous: str = "") -> str:
         """A code from the authenticator secret, never the same one twice in a row.
 
         Codes come from 30-second windows, so a refused code stays refused until the window
         turns over. Waiting for a new one is what makes a second attempt worth making.
         """
-        # Sites show the key in groups of four, and pyotp refuses the spaces (TODO 44).
-        totp = pyotp.TOTP("".join(str(secret or "").split()).upper())
+        with warnings.catch_warnings():
+            # The store sets the key length (Microsoft's 16 letters are 80 bits), so pyotp's advice to use a longer key only confuses.
+            warnings.simplefilter("ignore", pyotp.InsecureSecretWarning)
+            # Sites show the key in groups of four, and pyotp refuses the spaces (TODO 44).
+            totp = pyotp.TOTP("".join(str(secret or "").split()).upper())
         code = totp.now()
         waited = 0
         while previous and code == previous and waited < 35:
@@ -1288,30 +1327,37 @@ class BaseClaimer:
         key = store_key or self.store_name
         # Set only once the check really went to you over VNC, so a puzzle that vanished in the first seconds is not yours.
         self._handed_over = False
-        waited = 0
+        waited, recorded = 0, False
         # The last look comes right before asking, so a check that just cleared never pings you.
         while True:
             if not await present():
+                if recorded:
+                    settle_check(key, CHECK_PASSED)
                 return True
             if waited == 0:
+                recorded = True
                 reason = await reason_of()
                 self.logger.debug("%s: human check seen: %s", label, reason or "kind not read")
                 record_check(key, challenge_needs_you(reason), await page_brief(getattr(self, "page", None)))
                 self.__dict__.setdefault("_checks_counted", {})[key] = time.monotonic()
+                if waits_for_nobody(key) and challenge_needs_you(reason):
+                    # No picture either: it would reach you after the bot stopped waiting (15.12).
+                    self.logger.debug("%s: nobody answered this run's prompt, and this one needs a person, so it is not waited for.", label)
+                    settle_check(key, CHECK_LEFT)
+                    return False
                 # Every check is kept for a later look; DEBUG_SCREENSHOTS sends it like a failure.
                 await self.take_screenshot(f"challenge_{key}")
-                if waits_for_nobody(key) and challenge_needs_you(reason):
-                    self.logger.debug("%s: nobody answered this run's prompt, and this one needs a person, so it is not waited for.", label)
-                    return False
             if waited >= settle:
                 break
             await asyncio.sleep(2)
             waited += 2
         if not ask:
+            settle_check(key, CHECK_LEFT)
             return False
         self.logger.debug("%s: the human check is still there after %ds: %s", label, settle, await reason_of() or "kind not read")
         # Nobody answered this store's last prompt, so it is not asked again and the log does not claim it is.
         if waits_for_nobody(key):
+            settle_check(key, CHECK_LEFT)
             return False
 
         self.logger.warning("%s is behind a Cloudflare / captcha human-check – requesting manual solve via VNC.", label)
@@ -1324,18 +1370,20 @@ class BaseClaimer:
             return not await present()
 
         self._handed_over = True
-        return await self._wait_for_vnc_login(_cleared, custom_msg=custom_msg, store_key=store_key)
+        cleared = await self._wait_for_vnc_login(_cleared, custom_msg=custom_msg, store_key=store_key)
+        settle_check(key, CHECK_SOLVED if cleared else CHECK_UNANSWERED)
+        return cleared
 
     def _captcha_holds(self, ends) -> bool:
         """True once a captcha here went unsolved, for an item not on its known last run: it waits for the next run."""
         # A single run cannot tell a last run, so there everything waits for the next start instead of drawing puzzles.
         return waits_for_nobody(self.store_name) and not lost_before_next_run(ends)
 
-    def _captcha_held(self, held: int, item: str) -> None:
-        """Tell once how many items an unsolved captcha left for the next run."""
+    def _captcha_held(self, held: int, item: str, names=()) -> None:
+        """Tell once how many items an unsolved captcha left for the next run, and which."""
         if held:
             self.logger.warning("A captcha was not solved, so %d more %s(s) wait for the next run.", held, item)
-            needs_you(self.store_name, held, item, why=CAPTCHA_UNSOLVED)
+            needs_you(self.store_name, held, item, why=CAPTCHA_HELD, names=names)
 
     async def sleep(self, seconds: float) -> None:
         """Async sleep wrapper."""

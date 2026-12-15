@@ -288,4 +288,77 @@ class TestEpicCaptchaAsk:
 
     def test_on_asks_you_over_vnc(self, monkeypatch):
         assert _reload(monkeypatch, EG_CAPTCHA_ASK="true").eg_captcha_ask is True
+        assert _reload(monkeypatch).eg_captcha_close is False
+        assert _reload(monkeypatch, EG_CAPTCHA_CLOSE="true").eg_captcha_close is True
 
+
+
+class TestSettingsFromFiles:
+    """`<NAME>_FILE` points at a Docker secret instead of keeping the password in .env (#115)."""
+
+    def _file(self, tmp_path, text, name="secret"):
+        path = tmp_path / name
+        path.write_bytes(text.encode("utf-8"))
+        return str(path)
+
+    def test_a_password_file_fills_the_setting(self, monkeypatch, tmp_path):
+        cfg = _reload(monkeypatch, EG_PASSWORD="", EG_PASSWORD_FILE=self._file(tmp_path, "my pass  \r\n"))
+        assert cfg.eg_password == "my pass  "
+        assert not config_module._file_problems
+
+    def test_an_authenticator_key_from_a_file_is_read_like_one_from_env(self, monkeypatch, tmp_path):
+        cfg = _reload(monkeypatch, EG_OTP_KEY="", EG_OTP_KEY_FILE=self._file(tmp_path, "jbsw y3dp ehpk 3pxp\n"))
+        assert cfg.eg_otp_key == "JBSWY3DPEHPK3PXP"
+
+    def test_a_quoted_path_from_docker_run_still_opens(self, monkeypatch, tmp_path):
+        cfg = _reload(monkeypatch, EG_PASSWORD="", EG_PASSWORD_FILE=f"'{self._file(tmp_path, 'pw')}'")
+        assert cfg.eg_password == "pw"
+
+    def test_the_setting_itself_wins_and_both_are_named_without_values(self, monkeypatch, tmp_path):
+        cfg = _reload(monkeypatch, EG_PASSWORD="from-env", EG_PASSWORD_FILE=self._file(tmp_path, "from-file"))
+        assert cfg.eg_password == "from-env"
+        warning = [line for line in config_module.settings_warnings() if "EG_PASSWORD_FILE" in line]
+        assert len(warning) == 1 and "Both" in warning[0]
+        assert "from-env" not in warning[0] and "from-file" not in warning[0]
+
+    def test_the_same_value_in_both_is_no_conflict(self, monkeypatch, tmp_path):
+        _reload(monkeypatch, EG_PASSWORD="same", EG_PASSWORD_FILE=self._file(tmp_path, "same\n"))
+        assert not config_module._file_problems
+
+    def test_a_missing_file_leaves_the_setting_empty_and_says_so(self, monkeypatch, tmp_path):
+        cfg = _reload(monkeypatch, EG_PASSWORD="", EG_PASSWORD_FILE=str(tmp_path / "nope"))
+        assert not cfg.eg_password
+        warning = [line for line in config_module.settings_warnings() if "EG_PASSWORD_FILE" in line]
+        assert len(warning) == 1 and "cannot read (FileNotFoundError)" in warning[0]
+        assert str(tmp_path) not in warning[0]
+
+    def test_a_file_name_in_env_is_a_known_setting(self, monkeypatch, tmp_path):
+        _reload(monkeypatch, EG_PASSWORD="", EG_PASSWORD_FILE=self._file(tmp_path, "pw"))
+        monkeypatch.setattr(config_module, "_env_root", tmp_path / ".env")
+        monkeypatch.setattr(config_module, "_env_data", tmp_path / "config.env")
+        (tmp_path / ".env").write_text(f"EG_PASSWORD_FILE={tmp_path / 'secret'}\nNOPE_FILE=/x\n", encoding="utf-8")
+        warnings = config_module.settings_warnings()
+        assert not any(line.startswith("EG_PASSWORD_FILE") for line in warnings)
+        assert any(line.startswith("NOPE_FILE is not a setting") for line in warnings)
+
+    @pytest.mark.parametrize("text", ["", "\n", "\r\n"])
+    def test_an_empty_file_is_not_taken_and_says_so(self, monkeypatch, tmp_path, text):
+        cfg = _reload(monkeypatch, VNC_PASSWORD="", VNC_PASSWORD_FILE=self._file(tmp_path, text))
+        assert cfg.vnc_password_set is False
+        assert any("VNC_PASSWORD_FILE points to an empty file" in line for line in config_module.settings_warnings())
+
+    def test_a_setting_docker_reads_first_cannot_come_from_a_file(self, monkeypatch, tmp_path):
+        _reload(monkeypatch, PUID="", PUID_FILE=self._file(tmp_path, "1000"))
+        import os
+        assert not os.environ.get("PUID")
+        assert any(line.startswith("PUID_FILE does nothing") for line in config_module.settings_warnings())
+
+    def test_the_vnc_password_from_a_file_counts_as_set(self, monkeypatch, tmp_path):
+        cfg = _reload(monkeypatch, VNC_PASSWORD="", VNC_PASSWORD_FILE=self._file(tmp_path, "vnc"))
+        assert cfg.vnc_password_set is True
+
+
+class TestRepeatedFailsHours:
+    @pytest.mark.parametrize("raw,expected", [("", 0), ("24", 24), ("168", 168), ("-5", 0), ("day", 0)])
+    def test_hours_or_every_run(self, monkeypatch, raw, expected):
+        assert _reload(monkeypatch, NOTIFY_REPEATED_FAILS_HOURS=raw).notify_repeated_fails_hours == expected

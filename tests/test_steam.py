@@ -1,6 +1,7 @@
 """Steam: what may be claimed on a store page."""
 
 import asyncio
+import inspect
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -213,12 +214,123 @@ class TestAFailedSignInStopsTheRun:
     def test_the_loop_stops_once_signed_out(self):
         run = SOURCE.split("    async def run(", 1)[1].split("\n    async def ", 1)[0]
         after = run.split("if self._signed_out:", 1)[1][:500]
-        assert "len(todo) - index" in after and 'needs_you(self.store_name, left, "game")' in after and "break" in after
+        assert "len(todo) - index" in after and 'needs_you(self.store_name, left, "game", names=[g.get("title", "") for g in todo[index:]])' in after and "break" in after
 
     def test_keys_stay_queued_without_a_sign_in(self):
         keys = SOURCE.split("async def redeem_pending_keys", 1)[1].split("\n    async def ", 1)[0]
         stop = keys.index("if not await self._ensure_logged_in(URL_STORE):")
         assert stop < keys.index("return", stop) < keys.index("self._activate_key(")
+
+
+class TestOnlyYourAccountCountsAsSignedIn:
+    """#116: a page without Steam's sign-in link counted as signed in, so the noVNC wait ended after five seconds."""
+
+    class _Stub:
+        def __init__(self, answers, vnc_checks=1):
+            self.page = self
+            self.answers, self.reads, self.vnc_checks = list(answers), 0, vnc_checks
+            self.user, self.notify_games, self._signed_out = None, [], False
+
+        async def evaluate(self, script):
+            self.reads += 1
+            value = self.answers.pop(0) if self.answers else None
+            return json.dumps({"loggedIn": value, "user": "gabe" if value else ""})
+
+        async def get(self, url):
+            pass
+
+        async def sleep(self, seconds):
+            pass
+
+        async def _dismiss_cookie_banner(self):
+            pass
+
+        async def _wait_for_vnc_login(self, check_fn, custom_msg=None):
+            for _ in range(self.vnc_checks):
+                if await check_fn():
+                    return True
+            return False
+
+        def log_signed_in(self, username=None):
+            pass
+
+    @pytest.fixture(autouse=True)
+    def _no_credentials(self, monkeypatch):
+        monkeypatch.setattr(steam.cfg, "steam_username", None)
+        monkeypatch.setattr(steam.cfg, "steam_password", None)
+
+    def _sign_in(self, stub):
+        return asyncio.run(SteamClaimer._ensure_logged_in(stub, "https://store.steampowered.com/"))
+
+    def test_a_page_with_neither_mark_keeps_the_wait_going(self):
+        stub = self._Stub([None] * 20)
+        assert self._sign_in(stub) is False and stub.reads == 2 * steam.SIGN_IN_READS
+
+    def test_a_header_that_loads_late_is_read_again(self):
+        stub = self._Stub([None, None, True])
+        assert self._sign_in(stub) is True and stub.reads == 3 and stub.user == "gabe"
+
+    def test_the_sign_in_link_is_a_clear_answer(self):
+        stub = self._Stub([False, False])
+        assert self._sign_in(stub) is False and stub.reads == 2
+
+    def test_the_script_needs_your_account_to_say_signed_in(self):
+        assert "#account_pulldown" in steam.SIGN_IN_JS and "loggedIn: null" in steam.SIGN_IN_JS
+        assert "loggedIn: true, user: ''" not in steam.SIGN_IN_JS
+        # Live 7.12: the store's pages carry data-userinfo, the sign-in page has neither it nor a sign-in link in a header.
+        assert "data-userinfo" in steam.SIGN_IN_JS and "location.pathname.startsWith('/login')" in steam.SIGN_IN_JS
+
+
+class TestTheSignInForm:
+    """#116: Steam's 2026 sign-in page has no data-featuretarget="login", so the bot never found the account field."""
+
+    class _Stub:
+        def __init__(self, kept):
+            self.page, self.logger = self, steam.logger
+            self.kept, self.clicks, self.typed = list(kept), [], []
+
+        async def evaluate(self, script):
+            if script.startswith("!!"):
+                return True
+            return self.kept.pop(0) if self.kept else 0
+
+        async def sleep(self, seconds):
+            pass
+
+        async def _click_like_a_hand(self, finder, label):
+            self.clicks.append(label)
+            return True
+
+        async def _select_all(self):
+            pass
+
+        async def _type_like_a_hand(self, text):
+            self.typed.append(text)
+
+    def _fill(self, stub, value="name"):
+        return asyncio.run(SteamClaimer._fill_field(stub, steam.LOGIN_USER, value, "Steam: account name"))
+
+    def test_a_field_that_kept_the_text_is_filled_once(self):
+        stub = self._Stub([4])
+        assert self._fill(stub) is True and stub.typed == ["name"]
+
+    def test_a_field_that_lost_the_text_is_typed_again(self):
+        stub = self._Stub([0, 4])
+        assert self._fill(stub) is True and stub.typed == ["name", "name"]
+
+    def test_a_field_that_never_keeps_it_fails(self):
+        stub = self._Stub([0, 0])
+        assert self._fill(stub) is False and len(stub.typed) == 2
+
+    def test_both_page_versions_are_found(self):
+        for selector in (steam.LOGIN_USER, steam.LOGIN_PASSWORD, steam.LOGIN_SUBMIT):
+            assert 'div[data-featuretarget="login"]' in selector and 'form:has(input[type="password"])' in selector
+
+    def test_the_sign_in_types_with_the_keyboard(self):
+        login = SOURCE.split("async def _do_login", 1)[1].split("\n    async def _handle_steam_guard", 1)[0]
+        assert "send_keys" not in login and ".click()" not in login and "_fill_field" in login
+        fill = inspect.getsource(SteamClaimer._fill_field)
+        assert "_type_like_a_hand" in fill and "_click_like_a_hand" in fill and "send_keys" not in fill
 
 
 class TestActivatingKeysOnSteam:

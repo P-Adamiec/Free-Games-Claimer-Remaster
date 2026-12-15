@@ -18,19 +18,23 @@ Automatically claims free games on:
 - <img alt="logo prime-gaming" src="https://github.com/user-attachments/assets/7627a108-20c6-4525-a1d8-5d221ee89d6e" width="20" align="middle" /> **Amazon Prime Gaming** – monthly Prime Gaming catalogue + GOG, Microsoft and Legacy Games key redemption
 - <img alt="logo gog" src="https://github.com/user-attachments/assets/49040b50-ee14-4439-8e3c-e93cafd7c3a5" width="20" align="middle" /> **GOG** – periodic free giveaways
 - <img alt="logo microsoft" src="https://www.google.com/s2/favicons?domain=xbox.com&sz=64" width="20" align="middle" /> **Microsoft Store** – Prime Gaming code redemption + paid games while they are free to keep
-- <img alt="logo microsoft-rewards" src="https://www.google.com/s2/favicons?domain=rewards.bing.com&sz=64" width="20" align="middle" /> **Microsoft Rewards** – the daily points: the daily set, the one-visit tasks, punch cards and Bing searches up to the day's limit, streak protection kept on, and the points claimed before they expire. When Microsoft shows its bot warning on the dashboard, the bot stops everything else on that account for the run and only claims what was already earned, and a check from Bing ends that day's searches. Microsoft's terms do not count searches made by a bot and can close the Rewards account, so this is at your own risk (opt-in, add `msrewards` to `STORES`, see the [Disclaimer](./DISCLAIMER.md))
+- <img alt="logo microsoft-rewards" src="https://www.google.com/s2/favicons?domain=rewards.bing.com&sz=64" width="20" align="middle" /> **Microsoft Rewards** – the daily points, punch cards and Bing searches, with the points claimed before they expire (opt-in, add `msrewards` to `STORES`, at your own risk)
+- <img alt="logo nintendo" src="https://www.google.com/s2/favicons?domain=nintendo.com&sz=64" width="20" align="middle" /> **My Nintendo** – the Platinum Points of finished missions and the weekly sign-in gift (opt-in, add `nintendo` to `STORES`, new in 1.20, testers wanted)
 - <img alt="logo legacy-games" src="https://www.google.com/s2/favicons?domain=legacygames.com&sz=64" width="20" align="middle" /> **Legacy Games** – redeems the Legacy Games codes Prime Gaming hands out into your Legacy Games account before they expire, with the newsletter left unticked
 - <picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.simpleicons.org/ubisoft/ffffff" /><img alt="logo ubisoft" src="https://cdn.simpleicons.org/ubisoft/000000" width="20" align="middle" /></picture> **Ubisoft** – free game giveaways from [ubisoft.com/games/free](https://www.ubisoft.com/en-us/games/free) (giveaways only, never trials, demos or free weekends)
-- <img alt="logo aliexpress" src="https://www.google.com/s2/favicons?domain=aliexpress.com&sz=32" width="20" align="middle" /> **AliExpress** – automated daily check-in that collects coins, using a real-device mobile fingerprint to stay undetected and reading the balance from the coin API. Accounts that live on a country site (for example it.aliexpress.com) are recognised automatically. The coin page often arrives empty; the bot walks back to it up to `AE_PAGE_RETRIES` times (four by default), then reports it and moves on (see [Troubleshooting](#troubleshooting))
+- <img alt="logo aliexpress" src="https://www.google.com/s2/favicons?domain=aliexpress.com&sz=32" width="20" align="middle" /> **AliExpress** – the daily check-in that collects coins, with a real-device mobile fingerprint
 
 **GamerPower API**, asked once per run when a store in that run can use the answer, finds giveaways the stores themselves do not advertise, then hands each one to the matching store above. It also reaches these sites, which have no store module of their own and are chosen in `STORES` like any other store:
-- <img alt="logo fanatical" src="https://www.fanatical.com/favicon.ico" width="20" align="middle" /> **Fanatical** – free games, claimed through Fanatical's free checkout and confirmed in your Fanatical orders; the Steam key is then activated on your Steam account when `steam` is in `STORES`, and a key Fanatical does not show at the claim is looked for in Order History & Keys at most every 20 hours, five times, then left in your Fanatical library; when Fanatical e-mails a code to reveal the key, the bot stops looking (add `fanatical` to `STORES`, see the warning below)
+- <img alt="logo fanatical" src="https://www.fanatical.com/favicon.ico" width="20" align="middle" /> **Fanatical** – free games, claimed through its free checkout and confirmed in your orders, with the Steam key activated on Steam (add `fanatical` to `STORES`, see the warning below)
 - <img alt="logo itchio" src="https://itch.io/favicon.ico" width="20" align="middle" /> **Itch.io** – DRM-free indie giveaways, claimed to your library and verified there; a giveaway itch.io hands out as downloads only, such as a free bundle, is reported once and looked at again every three days (add `itchio` to `STORES`)
-- <img alt="logo indiegala" src="https://www.indiegala.com/favicon.ico" width="20" align="middle" /> **IndieGala** – free DRM-free games, claimed to your library and verified there (add `indiegala` to `STORES`, see the note below)
+- <img alt="logo indiegala" src="https://www.indiegala.com/favicon.ico" width="20" align="middle" /> **IndieGala** – free DRM-free games, plus one spin a day of its wheel of fortune (add `indiegala` to `STORES`, see the note below)
 - <img alt="logo alienware" src="https://www.alienwarearena.com/favicon.ico" width="20" align="middle" /> **Alienware Arena** – notify only: key giveaways cost ARP points and solve a captcha, so the bot tells you about them and you claim them yourself (add `alienware` to `STORES`)
 
 > [!NOTE]
-> **Your feedback helps with IndieGala.** Its login page always shows a captcha, so the bot types your e-mail and password and asks you over VNC to tick the box. IndieGala then keeps you signed in for 14 days, and the bot is built to hold on to that sign-in for all of them, so this happens at most once every two weeks and only when there is an IndieGala giveaway. Two-factor sign-in is not supported for IndieGala. Please tell us in the issues how it works for you, and bear with this store while it settles in.
+> **Your feedback helps with IndieGala.** Its login page always shows a captcha, so the bot types your e-mail and password and asks you over VNC to tick the box. IndieGala then keeps you signed in for 14 days, and the bot is built to hold on to that sign-in for all of them, so this happens about once every two weeks, for an IndieGala giveaway or the daily wheel of fortune, and at most once a day when nobody answers. Two-factor sign-in is not supported for IndieGala. Please tell us in the issues how it works for you, and bear with this store while it settles in.
+
+> [!NOTE]
+> **My Nintendo is new and I would like your help testing it.** It is the first release with it, and parts of it (the weekly sign-in gift, giving an account without a Mii one, a new account's tutorial) were only seen on one account. If you try it, please tell us in the issues what worked and what did not, with the log if something failed. It is off by default and at your own risk, see the [Disclaimer](./DISCLAIMER.md).
 
 > [!WARNING]
 > **Before you add `fanatical` to `STORES`, connect your Steam account on Fanatical once:** sign in at fanatical.com and link Steam under [Linked accounts](https://www.fanatical.com/en/account/linked-accounts) (a limited Steam account does not count). Some giveaways require it and the bot does not do it for you; when one finds Steam unlinked, the summary says so, and once you link it the next run claims it.
@@ -95,7 +99,7 @@ AE_PASSWORD=your_password
 DISCORD_WEBHOOK=https://discord.com/api/webhooks/...
 
 # Run only specific stores (comma-separated)
-# Leave commented to run the defaults (everything except fab, unity, msrewards and the sites
+# Leave commented to run the defaults (everything except fab, unity, msrewards, nintendo and the sites
 # with no module of their own: itchio, fanatical, indiegala, alienware)
 # STORES=steam,prime,gog
 ```
@@ -127,7 +131,7 @@ docker logs -f fgc-remaster
 
 ### 5. Update
 
-When a newer release is out, the bot tells you (`NOTIFY_UPDATES`). To take it, run this in the folder with your `docker-compose.yml`:
+When a newer release is out, the bot tells you (`NOTIFY_UPDATES`), and once per version about a development build you can test (`NOTIFY_DEV_UPDATES`). To take a release, run this in the folder with your `docker-compose.yml`:
 
 ```bash
 docker compose pull && docker compose up -d
@@ -135,9 +139,23 @@ docker compose pull && docker compose up -d
 
 ---
 
+## Store details
+
+What the longer entries in the list above mean in practice.
+
+**Microsoft Rewards.** The daily points: the daily set, the one-visit tasks, punch cards and Bing searches up to the day's limit, streak protection kept on, and the points claimed before they expire. With `MS_REWARDS_APP=true` (off by default) it also does the Bing phone app's daily check-in and Read to Earn, sent to Microsoft as the Android app. When Microsoft shows its bot warning on the dashboard, the bot stops everything else on that account for the run and only claims what was already earned, and a check from Bing ends that day's searches. Microsoft's terms do not count searches made by a bot and can close the Rewards account, so this is at your own risk (opt-in, add `msrewards` to `STORES`, see the [Disclaimer](./DISCLAIMER.md))
+
+**My Nintendo.** The Platinum Points of finished missions on [my.nintendo.com](https://my.nintendo.com): the bot signs in from Nintendo's own Sign in button, opens the weekly sign-in bonus gift on the home page, then opens Missions, reads your points and presses Collect points on every mission that is done, counting one only when your points grew. A new browser is asked once for a code Nintendo e-mails you, typed in over noVNC, and a reCAPTCHA goes to you there too. A new My Nintendo account starts with a tutorial that locks the missions until its Tutorial reward is picked once under Redeem points; the bot picks it itself, a Point Box for 50 Platinum Points, and never anything dearer. An account without a Mii gets a ready-made one (`NINTENDO_SET_MII`), and Nintendo's e-mails are switched only as `NINTENDO_NEWSLETTER` says. It never touches a mission that is not finished and never buys or redeems anything else. Nintendo's terms forbid bots and your Nintendo Account also holds your consoles and purchases, so this is at your own risk; please tell us in the issues how it goes (opt-in, add `nintendo` to `STORES`, see the [Disclaimer](./DISCLAIMER.md))
+
+**AliExpress.** Automated daily check-in that collects coins, using a real-device mobile fingerprint to stay undetected and reading the balance from the coin API. Accounts that live on a country site (for example it.aliexpress.com) are recognised automatically. The coin page often arrives empty; the bot walks back to it up to `AE_PAGE_RETRIES` times (four by default), then reports it and moves on (see [Troubleshooting](#troubleshooting))
+
+**Fanatical.** Free games, claimed through Fanatical's free checkout and confirmed in your Fanatical orders; the Steam key is then activated on your Steam account when `steam` is in `STORES`, and a key Fanatical does not show at the claim is looked for in Order History & Keys at most every 20 hours, five times, then left in your Fanatical library; when Fanatical e-mails a code to reveal the key, the bot stops looking (add `fanatical` to `STORES`, see the warning below)
+
+**IndieGala.** Free DRM-free games, claimed to your library and verified there, plus one spin a day of its wheel of fortune (a few cents of credit, GalaSilver or now and then a key, only reported, never spent) (add `indiegala` to `STORES`, see the note below)
+
 ## Configuration
 
-Options are set via environment variables in `.env`:
+Options are set via environment variables in `.env`, or read from files (see [Passwords in files instead of `.env`](#passwords-in-files-instead-of-env)):
 
 | Variable | Default | Description |
 |---|---|---|
@@ -151,6 +169,7 @@ Options are set via environment variables in `.env`:
 | `VNC_IP` | `localhost`| Host for VNC notification links. Alerts include a one-click `http://<VNC_IP>:<NOVNC_PORT>/?autoconnect=true`. A public address is masked in the log. |
 | `VNC_URL` | | Full public noVNC address for notification links, e.g. `https://fgc.example.tld`. Use it behind a reverse proxy: it keeps your scheme and drops the port, replacing `VNC_IP` and `NOVNC_PORT` in the link (`NOVNC_PORT` still publishes the container port). The log shows `***` for a public address; notifications keep it whole. |
 | `VNC_PASSWORD` | | Password for VNC access. Empty means no password: anyone who can reach the noVNC port can use the browser and every store it is signed in to, so set one unless only you can reach the machine. When `VNC_URL` or `VNC_IP` is a public address and the password is empty, the bot also notifies you at every start. That notice stays quiet when `VNC_URL` carries a proxy login (`user:password@`), and such a login then travels in every notification link (the log masks it). |
+| `VNC_EXTERNAL_AUTH` | `false` | `true` when a reverse proxy in front of noVNC asks for a login on a page of its own (forward auth, such as Authelia or Authentik). The "noVNC has no password" notice then stays quiet, without a login in `VNC_URL`. The bot cannot check the proxy, so set it only when one really guards the address. |
 | `SCHEDULER_HOURS`| `12` | Interval in whole hours between automatic claiming runs (for example: `1`, `12`, `24`, `72`). Set `0` to turn interval runs off; with no `SCHEDULER_FIXED_TIMES` either, the container runs once and stops, see `RUN_ONCE`. |
 | `SCHEDULER_TIMEZONE` | `UTC` | IANA timezone used for fixed daily scheduler times. |
 | `TZ` | | The container's own clock, log times included. When set, the browser uses it too and `BROWSER_TIMEZONE` is skipped. |
@@ -170,7 +189,8 @@ Options are set via environment variables in `.env`:
 | `EG_MOBILE` | `true` | Also claim Epic's weekly free mobile game (claimed on the same store page as the PC games). |
 | `EG_MOBILE_PLATFORMS` | `android,ios` | Which mobile versions to claim, Android and iOS are separate items of the same game. |
 | `EG_CLAIM_DLC` | `true` | Also claim the DLC giveaways GamerPower finds for Epic. Only DLC GamerPower gives a price for count, so codes for items inside a game stay out. |
-| `EG_CAPTCHA_ASK` | `false` | A picture puzzle in Epic's checkout (also Fab's). `false`: the game, and the rest of that run's games, wait for the next run, and the summary says a captcha was not solved; a game or asset whose giveaway ends before the next run still asks you, so it is not lost (with `RUN_ONCE`, or an outside scheduler, every game with a known end counts as on its last run). `true`: you are asked over VNC to solve it, once per game, for example in December, when Epic's free game changes every day. With the built-in scheduler, a puzzle you were asked about and did not solve within `VNC_LOGIN_TIMEOUT` (it also expires after about two minutes) then waits for you: the notification and the summary say until when, and once you open noVNC (reload it if it is already open) the bot opens that checkout again, so you get a fresh puzzle. Without you, a game whose giveaway ends before the next run gets one more try by the bot itself. A single run (`RUN_ONCE`, Ofelia, cron) does not wait: its next start tries again. |
+| `EG_CAPTCHA_ASK` | `false` | A picture puzzle in Epic's checkout (also Fab's). `false`: the game, and the rest of that run's games, wait for the next run, and the summary says a captcha was not solved; a game or asset whose giveaway ends before the next run still asks you, so it is not lost (with `RUN_ONCE`, or an outside scheduler, every game with a known end counts as on its last run). Once a game still free was stopped by a puzzle in an earlier run, waiting has not helped, so Epic then asks you as `true` would, and tries the games stopped before after the others. `true`: you are asked over VNC to solve it, once per game, for example in December, when Epic's free game changes every day. With the built-in scheduler, a puzzle you were asked about and did not solve within `VNC_LOGIN_TIMEOUT` (it also expires after about two minutes) then waits for you: the notification and the summary say until when, and once you open noVNC (reload it if it is already open) the bot opens that checkout again, so you get a fresh puzzle. Without you, a game whose giveaway ends before the next run gets one more try by the bot itself. A single run (`RUN_ONCE`, Ofelia, cron) does not wait: its next start tries again. |
+| `EG_CAPTCHA_CLOSE` | `false` | Experimental. When nobody solved a picture puzzle in Epic's checkout, close it and the checkout the way a person gives up (Escape, then the checkout's close button), instead of moving on with the puzzle still open. |
 | `PG_EMAIL` | | Prime Gaming (Amazon) email. |
 | `PG_PASSWORD` | | Prime Gaming password. |
 | `PG_OTP_KEY` | | Prime Gaming authenticator (TOTP) key. |
@@ -191,6 +211,7 @@ Options are set via environment variables in `.env`:
 | `MS_REWARDS_EMAIL` | `MS_EMAIL` | Microsoft Rewards account, only used when `msrewards` is in `STORES`. Leave the three `MS_REWARDS_` settings out to use the Microsoft Store account above. |
 | `MS_REWARDS_PASSWORD` | `MS_PASSWORD` | Password of that account (`PASSWORD` when it has its own e-mail). |
 | `MS_REWARDS_OTP_KEY` | `MS_OTP_KEY` (none when it has its own e-mail) | Authenticator (TOTP) secret of that account, auto-filled. |
+| `MS_REWARDS_APP` | `false` | Microsoft Rewards only, and riskier than the rest of it. After the searches the bot also does the Bing phone app's daily check-in (5 to 15 points, rising with the streak) and Read to Earn (30 points a day), sent to Microsoft as the Android Bing app with a key taken from the browser you are already signed in with, so no password is typed. Microsoft's [Rewards page](https://support.microsoft.com/accounts-billing/rewards/getting-the-most-out-of-microsoft-rewards) lists a mobile emulator among grounds to suspend the account and cancel its points, and a user in [#96](https://github.com/P-Adamiec/Free-Games-Claimer-Remaster/issues/96) reported two Rewards accounts blocked on another bot whose default settings include these tasks. Done once a day, never after Microsoft's bot warning or a Bing check; if Microsoft's sign-in asks you something, it asks you in noVNC. |
 | `STEAM_USERNAME` | | Steam username. |
 | `STEAM_PASSWORD` | | Steam password. |
 | `STEAM_CLAIM_DLC` | `true` | Also claim Steam DLC at 100% off, from GamerPower and from Steam's own search. A DLC whose base game you don't own is reported once, then again every three weeks while it stays free. `false` keeps Steam to full games. |
@@ -199,6 +220,10 @@ Options are set via environment variables in `.env`:
 | `UNITY_EMAIL` | | Unity Asset Store login email. |
 | `UNITY_PASSWORD` | | Unity Asset Store password. |
 | `UNITY_ACCEPT_TOS` | `true` | Accept the Asset Store EULA and the 14-day withdrawal waiver at Unity's checkout. Set to `false` to stop before them and be notified instead. |
+| `NINTENDO_EMAIL` | `EMAIL` | Nintendo Account e-mail or sign-in ID, only used when `nintendo` is in `STORES`. A new browser is asked once for a code Nintendo e-mails you, typed in over noVNC. |
+| `NINTENDO_PASSWORD` | `PASSWORD` | Nintendo Account password. A password Nintendo turns down is not tried again in the same run. |
+| `NINTENDO_NEWSLETTER` | | Nintendo's promotional e-mails, switched in your Nintendo Account's privacy settings: `true` turns them on (they give a monthly My Nintendo mission), `false` turns them off, empty leaves your own choice alone. |
+| `NINTENDO_SET_MII` | `true` | An account without a Mii gets a ready-made one in Mii Studio, which the home page's Mii bonuses need; `false` leaves the account without one. |
 | `UBI_EMAIL` | | Ubisoft Connect login email. |
 | `UBI_PASSWORD` | | Ubisoft Connect password. |
 | `UBI_OTP_KEY` | | Ubisoft authenticator (TOTP) secret, for accounts with two-step verification. |
@@ -208,7 +233,7 @@ Options are set via environment variables in `.env`:
 | `AE_FLAG_RETRIES` | `3` | How many times to wait and re-approach the coin page when the offer is capped. |
 | `AE_FLAG_WAIT` | `480` | Seconds to wait between retries (kept above AliExpress' ~7-min penalty so one wait clears it). |
 | `AE_PAGE_RETRIES` | `4` | How many extra approaches to make when the coin page loads but renders nothing. AliExpress serves it empty most of the time (measured: one usable page in eight looks), so each retry is a real chance at the daily check-in. `0` gives up on the first look. |
-| `STORES` | *(see note)* | Comma-separated list of stores to run. Empty runs `steam`, `epic`, `prime`, `gog`, `microsoft`, `ubisoft`, `aliexpress` and `legacy`. Add `fab`, `unity`, `msrewards`, `itchio`, `fanatical`, `indiegala` or `alienware` to switch one on. Put `msrewards` last, its searches take several minutes. GamerPower is asked once per run and its finds go to the store they belong to, so `steam` also claims the Steam giveaways it lists. |
+| `STORES` | *(see note)* | Comma-separated list of stores to run. Empty runs `steam`, `epic`, `prime`, `gog`, `microsoft`, `ubisoft`, `aliexpress` and `legacy`. Add `fab`, `unity`, `msrewards`, `nintendo`, `itchio`, `fanatical`, `indiegala` or `alienware` to switch one on. Put `msrewards` last, its searches take several minutes. GamerPower is asked once per run and its finds go to the store they belong to, so `steam` also claims the Steam giveaways it lists. |
 | `RESET_DB_GAMES` | `false` | Erase the database claims recorded within the last 7 days, at every start while it is on, to clear false positives. Codes and keys still waiting to be redeemed are kept. Set it back to `false` after one start. |
 | `FANATICAL_EMAIL` | | Fanatical account email. |
 | `FANATICAL_PASSWORD`| | Fanatical account password. |
@@ -237,9 +262,12 @@ Options are set via environment variables in `.env`:
 | `NOTIFY_ALREADY_CLAIMED`| `false` | Set to true to also list games you already own, check-ins already collected today and giveaways skipped on purpose (free to play, not a real giveaway). |
 | `NOTIFY_MISSING_BASE`| `true` | DLC you cannot claim because you do not own its base game: reported once, then again every three weeks while it stays free. Set to false to never list them. Buying the base game lets the next run claim the DLC. |
 | `NOTIFY_DOWNLOAD_ONLY`| `true` | Set to false to drop Itch.io giveaways that are only a download, with nothing to claim onto your account. Reported once by default, then silent. |
+| `NOTIFY_REPEATED_FAILS_HOURS` | `0` | A claim that keeps failing for the same reason, such as a giveaway whose checkout keeps failing, is in every summary (`0`). Set a number of hours, such as `24` or `168`, to see the same failure at most once in that time; a new reason counts as a new failure, a captcha, a blocking check or a sign-in that needs you is always shown, and the log still shows every run. |
 | `NOTIFY_UPDATES` | `true` | Check GitHub for a newer release (at startup, then at most once a day) and notify you once per version. Set to false to disable the check entirely, no request is made. |
+| `NOTIFY_DEV_UPDATES` | `true` | With the same daily check, tell you once per version about a development build to test, with how to switch to it (`FGC_TAG=dev`) and back. On the dev image it tells you about a newer development build instead. `false` keeps only the release notices; `NOTIFY_UPDATES=false` turns both off. |
 | `NOTIFY_LOGIN_REQUEST`| `true` | Set to false to disable VNC login request pings and the captcha reminders. (Applies to all services) |
 | `NOTIFY_SKIP_STORES` | | Comma-separated stores whose notifications are silenced (they still run/claim): the summary, VNC pings and error alerts. Takes every name `STORES` takes, aliases (`ae`, `ms`, `itch`) and the GamerPower sites included. Example: `aliexpress`. |
+| `NOTIFY_HIDE_PATTERN` | | A regular expression; every summary entry it matches is left out and the rest is still sent. Each entry is matched as `[title](address): status`, with the title, address and status as the store gave them, before the summary's formatting: `^\[Unknown\]` hides entries titled Unknown, `: failed$` failures that give no reason. It matches anywhere in the entry unless you anchor it with `^` or `$`; `(?i)` ignores upper and lower case and `|` joins several patterns. In `.env` write it as it is or in single quotes; in double quotes every backslash must be doubled. A captcha, check or sign-in that needs you is never hidden by it, and a pattern that is not valid hides nothing and is named in the startup warnings. |
 
 ### Two-factor sign-in
 
@@ -360,7 +388,7 @@ The application supports three scheduling modes: running on a recurring interval
 
 ### Selective module execution
 
-Run only specific stores using accepted module aliases (`steam`, `epic`, `prime`/`amazon`, `gog`, `ubisoft`/`ubi`, `fab`, `unity`, `microsoft`/`ms`/`xbox`, `msrewards`/`ms-rewards`/`microsoft-rewards`/`rewards`/`bing-rewards`, `aliexpress`/`ae`, `legacygames`/`legacy`/`lg`, `itchio`/`itch`, `fanatical`, `indiegala`, `alienware`):
+Run only specific stores using accepted module aliases (`steam`, `epic`, `prime`/`amazon`, `gog`, `ubisoft`/`ubi`, `fab`, `unity`, `microsoft`/`ms`/`xbox`, `msrewards`/`ms-rewards`/`microsoft-rewards`/`rewards`/`bing-rewards`, `nintendo`/`my-nintendo`/`mynintendo`, `aliexpress`/`ae`, `legacygames`/`legacy`/`lg`, `itchio`/`itch`, `fanatical`, `indiegala`, `alienware`):
 
 ```bash
 # Method 1: Via environment variable (recommended)
@@ -403,10 +431,12 @@ free-games-claimer-remaster/
 │   ├── fgc.db              # SQLite database of what was already claimed
 │   ├── browser/<store>/    # One persistent Chrome profile per store
 │   ├── screenshots/<store>/# Screenshots of failures, human checks and (with DEBUG) some claims
-│   ├── human_checks.json   # Every human check of the last two weeks
+│   ├── human_checks.json   # Every human check of the last two weeks, and how it ended
+│   ├── logs/fgc.log        # The masked log, kept across updates (20 MB at most)
 │   ├── browser_timezone.json # The time zone looked up for your IP address
 │   ├── update_check.json   # When GitHub was last asked for a newer release
 │   ├── gamerpower_routes.json # Which store each GamerPower link belongs to
+│   ├── told_fails.json     # Failures already told, with NOTIFY_REPEATED_FAILS_HOURS set
 │   ├── prime-gaming.json   # Prime Gaming games and their codes
 │   ├── ae_coin_api.json    # AliExpress check-in answers of the last run
 │   └── TurboVNC.log        # What the virtual screen printed
@@ -434,7 +464,8 @@ free-games-claimer-remaster/
 │       ├── unity.py        # Unity Asset Store weekly free asset
 │       ├── ubisoft.py      # Ubisoft giveaways (ubisoft.com/games/free)
 │       ├── microsoft.py    # Microsoft Store: Prime codes and paid games while free
-│       ├── ms_rewards.py   # Microsoft Rewards: daily set, Bing searches, claiming points (opt-in)
+│       ├── ms_rewards.py   # Microsoft Rewards: daily set, Bing searches, claiming points, optional Bing app tasks (opt-in)
+│       ├── nintendo.py     # My Nintendo: Platinum Points on my.nintendo.com (opt-in)
 │       ├── legacygames.py  # Legacy Games: redeeming the codes from Prime
 │       ├── aliexpress.py   # AliExpress check-in & coin collecting
 │       ├── epic_mobile.py  # Epic's weekly free Android/iOS game (detection only)
@@ -480,7 +511,7 @@ Both Discord and Apprise can be configured simultaneously, notifications are sen
 | Unity coupon not applied | Unity blocks the coupon while its checkout form is incomplete, see [Unity, one-time setup](#unity-one-time-setup). Two other reasons it stops on purpose: a checkout rendered in a language other than English, and `UNITY_ACCEPT_TOS=false`, which halts right before the EULA. |
 | AliExpress coins not collected | The coin page often loads as an empty shell. The bot walks back to it up to `AE_PAGE_RETRIES` times (four by default), then reports it and moves on. It has been seen working again on a later run; collect in the mobile app if it persists. |
 | Epic captcha | Epic asks now and then, sometimes inside the checkout window after "Add to library". A check that passes by itself (Cloudflare) is waited out; a picture puzzle leaves the game for the next run, which usually passes without one, and the summary says so. A game whose giveaway ends before that run, or any game with `EG_CAPTCHA_ASK=true`, asks you over VNC; if nobody solves it, with the built-in scheduler it waits for you to open noVNC until the time the notification gives, and the bot opens its checkout again once you connect. The EU right-of-withdrawal step is accepted for you. |
-| A store asks for captchas too often | The log ends each run with "Human checks in the last 7 days" per store, and `data/human_checks.json` lists the last two weeks of every check the bot meets, sign-in captchas, AliExpress's slider and Bing's check included: when, which store, a puzzle or a check that passes by itself, and the page, with no account data. Attach that file to an issue. |
+| A store asks for captchas too often | The log ends each run with "Human checks in the last 7 days" per store, and `data/human_checks.json` lists the last two weeks of every check the bot meets and how it ended (solved, expired, left for the next run, closed by the bot), sign-in captchas, AliExpress's slider and Bing's check included: when, which store, a puzzle or a check that passes by itself, and the page, with no account data. Attach that file to an issue. |
 | False positive claims | Set `RESET_DB_GAMES=true` in your `.env`, reboot the container, and the bot will forget the last 7 days of claims, allowing the logic to try claiming them again. Set it back to `false` afterwards, or it does this at every start. |
 | Setting seems to be ignored | The bot names every setting it does not read at startup, for example an invented `STEAM_ENABLE`, and every value that cannot mean what it says, for example `DRYRUN=maybe`, which counts as false. Passwords, e-mail addresses and webhook URLs are masked in that message. |
 | A store was skipped, saying it waited for you | It asked you for something in the browser (a sign-in, a code, a captcha) and nobody answered within `VNC_LOGIN_TIMEOUT`. That store stops asking for the rest of the run, so it does not sit on a login screen for hours or keep re-opening it; after a captcha nobody solved, Epic and Fab open nothing more in that run, except, with the built-in scheduler, a game on its last run, and a game kept for you waits until you open noVNC (see `EG_CAPTCHA_ASK`). With `EG_CAPTCHA_ASK` off, a picture puzzle in Epic's checkout does the same without asking you first, except for a game whose giveaway ends before the next run, which still asks you. The summary's "Needed you" line says why and how many games, keys or codes wait for the next run. Raise the timeout, or let the next run pick it up. |
@@ -518,9 +549,28 @@ The bot also runs with a read-only filesystem, as your own user and with every c
 
 Only the `fgc_data` volume and `/tmp`, which lives in memory, are written to, so your sign-ins survive restarts as before. Without `PUID` you can leave out `cap_add` as well.
 
+### Passwords in files instead of `.env`
+
+Any setting the bot itself reads can come from a file instead: add `_FILE` to its name and give the file's path, for example `EG_PASSWORD_FILE=/run/secrets/eg_password`. Passwords, authenticator keys (`*_OTP_KEY`) and notification tokens (`NOTIFY`, `DISCORD_WEBHOOK`) can then stay out of `.env`, as Docker secrets or files a tool such as SOPS writes. With Docker Compose:
+
+```yaml
+services:
+  app:
+    secrets:
+      - eg_password
+    environment:
+      EG_PASSWORD_FILE: /run/secrets/eg_password
+
+secrets:
+  eg_password:
+    file: ./secrets/eg_password.txt
+```
+
+The file holds only the value, and a line break at its end is ignored. When both `EG_PASSWORD` and `EG_PASSWORD_FILE` are set, `EG_PASSWORD` is used and the log says so at start, as it does for a file the bot cannot read. With `PUID` set, that user has to be able to read the file. `VNC_PASSWORD_FILE` works too: when its file cannot be read or is empty, the container stops with a line in the log saying so, rather than start noVNC without a password. Docker and the start scripts read `PUID`, `PGID`, `TZ`, `WIDTH`, `HEIGHT`, `DEPTH`, `NOVNC_PORT`, `VNC_PORT`, `BROWSER_DIR` and `FGC_TAG` before the bot starts, so those stay plain settings, and the log says so if one is given as a file.
+
 ### Sessions, profiles and the data volume
 
-The bot keeps three main things outside the container: one browser profile per store, which holds your logins, `fgc.db`, which records what has already been claimed, and `used_*_codes.txt`, the list of recovery codes already spent. Small files sit beside them: the screenshots, `human_checks.json`, `browser_timezone.json`, `update_check.json`, `gamerpower_routes.json`, `prime-gaming.json`, `ae_coin_api.json` and `TurboVNC.log`. All of it lives in the `fgc_data` volume. **The program itself is not in there**, it comes with the image, so deleting the volume never updates anything. It only makes you sign in again.
+The bot keeps three main things outside the container: one browser profile per store, which holds your logins, `fgc.db`, which records what has already been claimed, and `used_*_codes.txt`, the list of recovery codes already spent. Small files sit beside them: the screenshots, `logs/fgc.log`, `human_checks.json`, `told_fails.json`, `browser_timezone.json`, `update_check.json`, `gamerpower_routes.json`, `prime-gaming.json`, `ae_coin_api.json` and `TurboVNC.log`. All of it lives in the `fgc_data` volume. **The program itself is not in there**, it comes with the image, so deleting the volume never updates anything. It only makes you sign in again.
 
 Itch.io, Fanatical, IndieGala and Alienware Arena share one profile called `base`, because one browser claims them all in a row. Fab rides Epic's profile for the same reason, and Microsoft Rewards uses the Microsoft Store's profile when it is the same account, otherwise its own `msrewards` one.
 
@@ -555,7 +605,7 @@ The log already carries the bot's diagnostic detail, because `DEBUG` is on by de
 
 1. **Check you are on the newest code first**, the fix may already exist. `docker logs fgc-remaster | head -20` prints the version in the banner. To try the development build, set `FGC_TAG=dev` in `.env`, then `docker compose pull` and `docker compose up -d`.
 2. If your `.env` has `DEBUG=false`, remove that line and restart (`docker compose up -d`), then reproduce the problem.
-3. Collect the log. Go to the folder that holds your `docker-compose.yml` and run `docker logs fgc-remaster --tail 500 > fgc.log.txt` (with your container's name if you changed it, `docker ps` shows it). **The file appears in that folder, next to `docker-compose.yml`**, and you drag it into the GitHub comment box. Pasting the terminal output of the command itself sends us nothing, the log is inside the file. Prefer pasting? Run `docker logs fgc-remaster --tail 100` and put the output between triple backticks. Your passwords, two-factor secrets and notification tokens show as `***`, e-mail addresses as `p***@gmail.com`, other account names (such as your first name on Amazon) by their first letter, and game codes by their first five characters, so either way it should be safe to share, but please have a final look at it before sending.
+3. Collect the log. The bot also keeps it in `data/logs/fgc.log` (masked, up to 20 MB, kept when the container is recreated by an update), so `docker cp fgc-remaster:/fgc/data/logs/fgc.log .` copies more history than the container keeps. Otherwise go to the folder that holds your `docker-compose.yml` and run `docker logs fgc-remaster --tail 500 > fgc.log.txt` (with your container's name if you changed it, `docker ps` shows it). **The file appears in that folder, next to `docker-compose.yml`**, and you drag it into the GitHub comment box. Pasting the terminal output of the command itself sends us nothing, the log is inside the file. Prefer pasting? Run `docker logs fgc-remaster --tail 100` and put the output between triple backticks. Your passwords, two-factor secrets and notification tokens show as `***`, e-mail addresses as `p***@gmail.com`, other account names (such as your first name on Amazon) by their first letter, and game codes by their first five characters, so either way it should be safe to share, but please have a final look at it before sending.
 4. **Keep that file, then try it clean.** Leftover state explains a surprising share of these:
    ```bash
    docker compose down -v     # stops the bot and throws away logins and claim history

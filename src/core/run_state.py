@@ -19,6 +19,8 @@ CAPTCHA_UNSOLVED = "a captcha was not solved"
 # The same, for a giveaway that ends before the next run: "waits for the next run" would not be true.
 CAPTCHA_ENDS = "a captcha was not solved before the giveaway ends"
 NO_ANSWER = "nobody answered over VNC"
+# Items left unopened after that captcha, so they drew no puzzle of their own (live 26.11: "5 games wait" was 1 puzzle and 4 of these).
+CAPTCHA_HELD = "not opened after the captcha"
 # Asks the scheduler when it runs the bot next, at the moment that is needed; None for a single run.
 _next_run_source = None
 _run_started: datetime | None = None
@@ -52,11 +54,24 @@ def mark_answered(store: str) -> None:
     _unanswered.discard(_key(store))
 
 
-def needs_you(store: str, skipped: int, item: str, why: str = NOT_SIGNED_IN) -> None:
-    """Count the items (game, key, code) this store left for the next run without you, and why; 0 when not known yet."""
+# The names behind each count, so the summary says which games wait, not only how many.
+_names: dict[tuple, list[str]] = {}
+# A long list is cut here, so one summary line stays readable.
+NAMES_SHOWN = 8
+
+
+def needs_you(store: str, skipped: int, item: str, why: str = NOT_SIGNED_IN, names=()) -> None:
+    """Count the items (game, key, code) this store left for the next run without you, and why, naming them when known."""
     key = _key(store)
     if key:
         _skipped[(key, why, item)] = _skipped.get((key, why, item), 0) + skipped
+        kept = _names.setdefault((key, why, item), [])
+        kept.extend(n for n in names if n and n not in kept)
+
+
+def waiting_names() -> dict:
+    """(store, why, item) mapped to the names of the items left, where the store knew them."""
+    return {k: list(v) for k, v in _names.items() if v}
 
 
 def waiting_for_you() -> dict:
@@ -64,11 +79,22 @@ def waiting_for_you() -> dict:
     return dict(_skipped)
 
 
-def describe_wait(why: str, count: int, item: str) -> str:
-    """The sentence for the summary, e.g. 'a captcha was not solved, so 3 games wait for the next run.'"""
+def describe_wait(why: str, count: int, item: str, names=()) -> str:
+    """The sentence for the summary, e.g. 'a captcha was not solved, so 2 games wait for the next run: A, B.'"""
+    sentence = _wait_sentence(why, count, item)
+    if not names:
+        return sentence
+    shown = ", ".join(names[:NAMES_SHOWN]) + (f" and {len(names) - NAMES_SHOWN} more" if len(names) > NAMES_SHOWN else "")
+    return f"{sentence[:-1]}: {shown}."
+
+
+def _wait_sentence(why: str, count: int, item: str) -> str:
+    """The summary sentence without the names."""
     if not count:
         return f"{why}, so nothing was claimed."
     plural = "" if count == 1 else "s"
+    if why == CAPTCHA_HELD:
+        return f"{count} more {item}{plural} {'was' if count == 1 else 'were'} {why} and wait{'s' if count == 1 else ''} for the next run."
     if why == CAPTCHA_ENDS:
         return f"{why}, so {count} {item}{plural} could not be claimed."
     return f"{why}, so {count} {item}{plural} wait{'s' if count == 1 else ''} for the next run."
@@ -170,5 +196,6 @@ def reset_run_state() -> None:
     global _run_started
     _unanswered.clear()
     _skipped.clear()
+    _names.clear()
     _booked.clear()
     _run_started = datetime.now(timezone.utc)

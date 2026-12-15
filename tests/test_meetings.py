@@ -121,6 +121,9 @@ def _epic_stub(monkeypatch, ask_setting, ends=None, meeting=False, with_you=Fals
                              "_checkout_challenge_present": staticmethod(reason),
                              "_wait_out_challenge": staticmethod(wait_out)})()
     stub._checkout_asked, stub._checkout_puzzles, stub._checkout_stuck, stub._checkout_handed = set(), set(), set(), {}
+    stub._puzzle_streak = False
+    stub._asks_now = EpicGamesClaimer._asks_now.__get__(stub)
+    stub._checkout_solved, stub._came_since_prompt = set(), EpicGamesClaimer._came_since_prompt.__get__(stub)
     stub._ends_now, stub._claiming_url, stub._seen_at_prompt = ends, "https://store.epicgames.com/p/galaxy-kart", None
     stub._meeting, stub._with_you, stub._from_list, stub._platform_labels = meeting, with_you, True, {}
     asyncio.run(EpicGamesClaimer._clear_checkout_challenge(stub, "Galaxy Kart"))
@@ -161,6 +164,79 @@ class TestAPuzzleNobodySolvedIsKept:
     def test_at_a_meeting_you_are_asked_at_once_and_nothing_is_kept_again(self, monkeypatch, with_you, ask):
         asked, kept = _epic_stub(monkeypatch, False, meeting=True, with_you=with_you)
         assert asked == [ask] and kept == {}
+
+
+class TestTheNextPuzzleOfTheSameOrder:
+    """Live 8.12: Epic showed a puzzle after Get and another after I accept; the second went to nobody though you had come."""
+
+    def _second(self, monkeypatch, viewers, seen, solved=False, clears=False, handed=False, lengths=(0, 0)):
+        from src.stores import epic as epic_module
+        from src.stores.epic import EpicGamesClaimer
+        monkeypatch.setattr(run_state, "_next_run_source", lambda: datetime.now(timezone.utc) + timedelta(hours=12))
+        monkeypatch.setattr(epic_module.cfg, "eg_captcha_ask", True)
+        monkeypatch.setattr(epic_module, "vnc_viewers", lambda: viewers)
+        monkeypatch.setattr(epic_module, "settle_check", lambda *a, **kw: None)
+        asked = []
+
+        async def reason():
+            return "checkout frame, frame: https://newassets.hcaptcha.com/captcha/v1/static/hcaptcha.html"
+
+        async def wait_out(*args, **kwargs):
+            asked.append(kwargs["ask"])
+            stub._handed_over = handed
+            return clears
+
+        async def answer_lengths():
+            return list(lengths)
+
+        stub = type("Stub", (), {"store_name": "epic", "_book": EpicGamesClaimer._book,
+                                 "_checkout_challenge_reason": staticmethod(reason),
+                                 "_checkout_challenge_present": staticmethod(reason),
+                                 "_wait_out_challenge": staticmethod(wait_out),
+                                 "_captcha_answer_lengths": staticmethod(answer_lengths)})()
+        # The first puzzle of this order was already handed to you.
+        stub._checkout_asked, stub._checkout_puzzles, stub._checkout_stuck, stub._checkout_handed = {"Galaxy Kart"}, set(), set(), {}
+        stub._checkout_solved = {"Galaxy Kart"} if solved else set()
+        stub._puzzle_streak, stub._seen_at_prompt = False, seen
+        stub._asks_now = EpicGamesClaimer._asks_now.__get__(stub)
+        stub._came_since_prompt = EpicGamesClaimer._came_since_prompt.__get__(stub)
+        stub._ends_now, stub._claiming_url = None, "https://store.epicgames.com/p/galaxy-kart"
+        stub._meeting, stub._with_you, stub._from_list, stub._platform_labels = False, False, True, {}
+        asyncio.run(EpicGamesClaimer._clear_checkout_challenge(stub, "Galaxy Kart"))
+        return asked, stub
+
+    def test_nobody_came_so_it_is_kept_without_asking_again(self, monkeypatch):
+        asked, _ = self._second(monkeypatch, viewers={"41"}, seen={"41"})
+        assert asked == [False] and run_state.booked()["epic"][0]["title"] == "Galaxy Kart"
+
+    def test_you_solved_the_first_so_the_second_is_yours(self, monkeypatch):
+        asked, _ = self._second(monkeypatch, viewers={"41"}, seen={"41"}, solved=True)
+        assert asked == [True]
+
+    def test_you_opened_novnc_after_the_call_so_the_second_is_yours(self, monkeypatch):
+        asked, _ = self._second(monkeypatch, viewers={"41", "57"}, seen={"41"})
+        assert asked == [True]
+
+    def test_a_solve_with_nobody_in_novnc_does_not_call_again(self, monkeypatch):
+        # 8.12: hCaptcha filled an answer by itself, so a solve counts only with someone watching.
+        asked, _ = self._second(monkeypatch, viewers=set(), seen=set(), solved=True)
+        assert asked == [False]
+
+    def test_an_expired_puzzle_takes_the_solve_back(self, monkeypatch):
+        _, stub = self._second(monkeypatch, viewers={"41", "57"}, seen={"41"}, solved=True, clears=True, handed=True)
+        assert stub._checkout_solved == set()
+
+    def test_without_novnc_to_watch_only_a_solve_counts(self, monkeypatch):
+        asked, _ = self._second(monkeypatch, viewers=None, seen=set())
+        assert asked == [False]
+
+    def test_a_filled_answer_is_remembered_as_your_solve(self, monkeypatch):
+        _, stub = self._second(monkeypatch, viewers={"41", "57"}, seen={"41"}, clears=True, handed=True, lengths=(0, 5083))
+        assert "Galaxy Kart" in stub._checkout_solved and stub._checkout_handed == {}
+
+    def test_an_empty_answer_is_not(self, monkeypatch):
+        _, stub = self._second(monkeypatch, viewers={"41", "57"}, seen={"41"}, clears=True, handed=True)
+        assert stub._checkout_solved == set() and stub._checkout_handed == {"Galaxy Kart": 1}
 
 
 def test_fab_keeps_the_whole_listing_for_its_meeting(monkeypatch):
@@ -320,7 +396,7 @@ class TestAnEpicMeeting:
         _, seen = self._run(monkeypatch, [first, self._item("b"), self._item("c", last_chance=True)], True,
                             unanswered_after=first["data"])
         assert [url.rsplit("/", 1)[-1] for url, _, _ in seen["claims"]] == ["a", "c"]
-        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_UNSOLVED, "game"): 1}
+        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_HELD, "game"): 1}
 
 
 class TestJoiningTheMeetingUnopened:
@@ -380,7 +456,8 @@ class TestJoiningTheMeetingUnopened:
         monkeypatch.setattr(db.cfg, "eg_captcha_ask", False)
         _, loads = self._claim(db)
         assert loads == [] and run_state.booked() == {}
-        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_UNSOLVED, "game"): 1}
+        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_HELD, "game"): 1}
+        assert run_state.waiting_names() == {("epic", run_state.CAPTCHA_HELD, "game"): ["Sorry"]}
 
     @pytest.mark.parametrize("status", ["failed:missing_base", "skipped:not-free"])
     def test_a_game_you_cannot_get_anyway_is_not_counted(self, db, monkeypatch, status):
@@ -417,7 +494,7 @@ class TestJoiningTheMeetingUnopened:
         # Without a next run nobody can say this is its last chance, and the next start tries again.
         monkeypatch.setattr(run_state, "_next_run_source", lambda: None)
         assert self._claim_ending(db, monkeypatch) == []
-        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_UNSOLVED, "game"): 1}
+        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_HELD, "game"): 1}
 
 
 class TestTheSummaryLines:
@@ -518,7 +595,7 @@ def test_a_fab_meeting_decides_by_the_kept_flag(monkeypatch):
 class TestAnOpenNoVNCIsTold:
     """A VPS with port 7080 open and no VNC_PASSWORD gives strangers a browser signed in to your stores."""
 
-    def _sent(self, monkeypatch, url, password=False):
+    def _sent(self, monkeypatch, url, password=False, external=False):
         import main
         sent = []
 
@@ -527,6 +604,7 @@ class TestAnOpenNoVNCIsTold:
 
         monkeypatch.setattr(main, "notify", notify)
         monkeypatch.setattr(main.cfg, "vnc_password_set", password)
+        monkeypatch.setattr(main.cfg, "vnc_external_auth", external)
         monkeypatch.setattr(main.cfg, "vnc_url_base", url)
         asyncio.run(main.warn_open_novnc())
         return sent
@@ -544,6 +622,13 @@ class TestAnOpenNoVNCIsTold:
 
     def test_a_password_ends_it(self, monkeypatch):
         assert self._sent(monkeypatch, "https://fgc.example.com", password=True) == []
+
+    def test_a_proxy_with_its_own_login_page_ends_it(self, monkeypatch):
+        # #112: forward auth asks on a page of its own, so there is no user:password@ to put in VNC_URL.
+        assert self._sent(monkeypatch, "https://fgc.example.com", external=True) == []
+
+    def test_the_warning_names_the_switch(self, monkeypatch):
+        assert "VNC_EXTERNAL_AUTH=true" in self._sent(monkeypatch, "https://fgc.example.com")[0]
 
 
 class TestAnAssetYouHaveIsLeftAlone:

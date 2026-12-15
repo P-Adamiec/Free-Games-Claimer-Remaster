@@ -113,7 +113,7 @@ class TestAnUnsolvedCaptchaStopsTheStore:
         run_state.mark_unanswered("epic")
         assert self._holds() is True
         BaseClaimer._captcha_held(self._Store(), 3, "game")
-        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_UNSOLVED, "game"): 3}
+        assert run_state.waiting_for_you() == {("epic", run_state.CAPTCHA_HELD, "game"): 3}
 
     def test_an_item_on_its_last_run_is_still_tried(self, monkeypatch):
         from datetime import datetime, timedelta, timezone
@@ -147,3 +147,56 @@ class TestEveryRunStartsClean:
         run_state.reset_run_state()
         assert run_state.waits_for_nobody("itchio") is False
         assert run_state.waiting_for_you() == {}
+
+
+
+class TestGamesLeftUnopenedAfterACaptcha:
+    """Live 26.11: "a captcha was not solved, so 5 games wait" was one puzzle and four games never opened."""
+
+    def test_they_get_a_sentence_of_their_own(self):
+        assert run_state.describe_wait(run_state.CAPTCHA_HELD, 4, "game") == "4 more games were not opened after the captcha and wait for the next run."
+        assert run_state.describe_wait(run_state.CAPTCHA_HELD, 1, "asset") == "1 more asset was not opened after the captcha and waits for the next run."
+
+    def test_they_come_after_the_game_that_met_the_puzzle(self):
+        # The summary sorts its lines, so the puzzle's own line has to come first.
+        assert sorted([run_state.CAPTCHA_HELD, run_state.CAPTCHA_UNSOLVED, run_state.CAPTCHA_ENDS])[-1] == run_state.CAPTCHA_HELD
+
+
+class TestTheSummaryNamesWhatWaits:
+    """Owner, 26.11: "5 games wait for the next run" said how many, not which."""
+
+    def test_the_names_come_with_the_count(self):
+        run_state.needs_you("epic", 1, "game", why=run_state.CAPTCHA_UNSOLVED, names=["Bread & Fred"])
+        run_state.needs_you("epic", 2, "game", why=run_state.CAPTCHA_HELD, names=["A Tiny Sticker Tale (iOS)", "Firestone (iOS)"])
+        run_state.needs_you("epic", 1, "game", why=run_state.CAPTCHA_HELD, names=["Firestone (iOS)"])
+        assert run_state.waiting_for_you()[("epic", run_state.CAPTCHA_HELD, "game")] == 3
+        assert run_state.waiting_names() == {("epic", run_state.CAPTCHA_UNSOLVED, "game"): ["Bread & Fred"],
+                                             ("epic", run_state.CAPTCHA_HELD, "game"): ["A Tiny Sticker Tale (iOS)", "Firestone (iOS)"]}
+
+    def test_the_sentence_lists_them(self):
+        assert (run_state.describe_wait(run_state.CAPTCHA_HELD, 2, "game", ["A Tiny Sticker Tale (iOS)", "Firestone (iOS)"])
+                == "2 more games were not opened after the captcha and wait for the next run: A Tiny Sticker Tale (iOS), Firestone (iOS).")
+        assert (run_state.describe_wait(run_state.CAPTCHA_UNSOLVED, 1, "game", ["Bread & Fred"])
+                == "a captcha was not solved, so 1 game waits for the next run: Bread & Fred.")
+
+    def test_a_long_list_is_cut(self):
+        names = [f"Game {i}" for i in range(12)]
+        assert run_state.describe_wait(run_state.NOT_SIGNED_IN, 12, "game", names).endswith("Game 7 and 4 more.")
+
+    def test_without_names_the_sentence_stays_as_it_was(self):
+        assert run_state.describe_wait(run_state.CAPTCHA_UNSOLVED, 3, "game") == "a captcha was not solved, so 3 games wait for the next run."
+
+    def test_a_new_run_starts_without_names(self):
+        run_state.needs_you("steam", 1, "key", names=["Letter Quest"])
+        run_state.reset_run_state()
+        assert run_state.waiting_names() == {}
+
+
+class TestMobileGamesAreNamedWithTheirPlatform:
+    @pytest.mark.parametrize("name,label,expected", [("A Tiny Sticker Tale Ios", "iOS", "A Tiny Sticker Tale (iOS)"),
+                                                     ("Firestone Online Idle Rpg Android", "Android", "Firestone Online Idle Rpg (Android)"),
+                                                     ("Galaxy Kart", "Android", "Galaxy Kart (Android)"),
+                                                     ("Bread And Fred", None, "Bread And Fred")])
+    def test_the_platform_goes_in_brackets(self, name, label, expected):
+        from src.stores.epic import named_with_platform
+        assert named_with_platform(name, label) == expected

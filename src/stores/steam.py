@@ -10,8 +10,8 @@ import re
 from sqlalchemy import select
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-from src.core.claimer import (BaseClaimer, account_key, filenamify, mark_page_checked, older_than, row_extra,
-                              track_missing_base)
+from src.core.claimer import (BaseClaimer, account_key, css_finder, filenamify, mark_page_checked, older_than,
+                              row_extra, track_missing_base)
 from src.core.config import cfg
 from src.core.database import ClaimedGame, async_session, get_or_create
 from src.core.run_state import needs_you
@@ -92,10 +92,32 @@ JSON.stringify(((dry) => {""" + DEMO_JS + r"""
     return { success: false };
 })(""" + ("true" if dry else "false") + "))"
 
+# Steam's own account data decides; a page without it (blank, half-loaded) is null, never a sign-in (#116).
+SIGN_IN_JS = """JSON.stringify((() => {
+    if (location.pathname.startsWith('/login')) return { loggedIn: false, user: '', mark: 'login page' };
+    const user = (document.querySelector('#account_pulldown')?.textContent || '').trim();
+    if (user) return { loggedIn: true, user, mark: 'account menu' };
+    let info = null;
+    try { info = JSON.parse(document.querySelector('#application_config')?.getAttribute('data-userinfo') || 'null'); } catch (e) {}
+    if (info && typeof info.logged_in === 'boolean') return { loggedIn: info.logged_in, user: '', mark: 'userinfo' };
+    for (const a of document.querySelectorAll('a.global_action_link')) {
+        if (a.getAttribute('href')?.includes('/login/')) return { loggedIn: false, user: '', mark: 'sign-in link' };
+    }
+    return { loggedIn: null, user: '', mark: 'none' };
+})())"""
+SIGN_IN_READS = 4
+
+# The 2026 sign-in page is a plain form; the older one sat in data-featuretarget="login" (#116).
+LOGIN_FORM = ('div[data-featuretarget="login"] {0}', 'form:has(input[type="password"]) {0}')
+LOGIN_USER, LOGIN_PASSWORD, LOGIN_SUBMIT = (", ".join(f.format(part) for f in LOGIN_FORM)
+                                            for part in ('input[type="text"]', 'input[type="password"]',
+                                                         'button[type="submit"]'))
+
+
 # "Remember me" is a div with role="checkbox", ticked by default, so it is clicked only when off (#65).
 REMEMBER_ME_JS = r"""
 (() => {
-    const form = document.querySelector('div[data-featuretarget="login"]') || document;
+    const form = document.querySelector('div[data-featuretarget="login"], form:has(input[type="password"])') || document;
     const box = form.querySelector('[role="checkbox"]');
     if (!box) return "not_found";
     if (box.getAttribute('aria-checked') === 'true') return "already";
@@ -105,8 +127,8 @@ REMEMBER_ME_JS = r"""
 """
 # React applies the click a moment later, so the state is read again afterwards.
 REMEMBER_ME_STATE_JS = (
-    "(document.querySelector('div[data-featuretarget=\"login\"] [role=\"checkbox\"]')"
-    "?.getAttribute('aria-checked')) || 'missing'"
+    "(document.querySelector('div[data-featuretarget=\"login\"] [role=\"checkbox\"], "
+    "form:has(input[type=\"password\"]) [role=\"checkbox\"]')?.getAttribute('aria-checked')) || 'missing'"
 )
 
 URL_REGISTER_KEY = "https://store.steampowered.com/account/registerkey?l=english"
@@ -211,7 +233,7 @@ class SteamClaimer(BaseClaimer):
                 if self._signed_out:
                     left = len(todo) - index
                     logger.error("Aborting Steam flow due to login failure, %d game(s) left for the next run.", left)
-                    needs_you(self.store_name, left, "game")
+                    needs_you(self.store_name, left, "game", names=[g.get("title", "") for g in todo[index:]])
                     if cfg.notify_errors:
                         await self.notify("steam: could not sign in, the rest is left for the next run.")
                     break
@@ -250,7 +272,7 @@ class SteamClaimer(BaseClaimer):
             await self.sleep(3)
             if not await self._ensure_logged_in(URL_STORE):
                 logger.error("Not signed in to Steam, the %d key(s) stay queued for the next run.", len(waiting))
-                needs_you(self.store_name, len(waiting), "key")
+                needs_you(self.store_name, len(waiting), "key", names=[title for _id, title, _code in waiting])
                 return
             for row_id, title, key in waiting:
                 if not await self._activate_key(row_id, title, key):
@@ -381,29 +403,26 @@ class SteamClaimer(BaseClaimer):
     async def _ensure_logged_in(self, return_url: str) -> bool:
         """Check login status on current page, log in if needed, return to game url; False only when nobody finished it."""
         async def _is_logged_in() -> bool:
-            result = await self.page.evaluate(
-                """
-                JSON.stringify((() => {
-                    const el = document.querySelector('#account_pulldown');
-                    if (el) {
-                        const text = (el.textContent || '').trim();
-                        if (text.length > 0) return { loggedIn: true, user: text };
-                    }
-                    const links = document.querySelectorAll('a.global_action_link');
-                    for (const a of links) {
-                        if (a.getAttribute('href')?.includes('/login/')) return { loggedIn: false, user: '' };
-                    }
-                    return { loggedIn: true, user: '' };
-                })())
-                """
-            )
-            try:
-                data = json.loads(result) if isinstance(result, str) else {}
-            except (json.JSONDecodeError, TypeError):
-                data = {}
+            data = {}
+            for read in range(SIGN_IN_READS):
+                if read:
+                    await self.sleep(2)
+                result = await self.page.evaluate(SIGN_IN_JS)
+                try:
+                    data = json.loads(result) if isinstance(result, str) else {}
+                except (json.JSONDecodeError, TypeError):
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+                if data.get("loggedIn") is not None:
+                    break
             if data.get("loggedIn"):
                 self.user = data.get("user", "") or cfg.steam_username or "unknown"
+                logger.debug("Steam sign-in seen in the %s.", data.get("mark", "page"))
                 return True
+            if data.get("loggedIn") is None:
+                logger.debug("Steam shows neither your account nor a sign-in link after %d reads, so you do not count as signed in.",
+                             SIGN_IN_READS)
             return False
 
         if await _is_logged_in():
@@ -453,40 +472,14 @@ class SteamClaimer(BaseClaimer):
         return True
 
     async def _do_login(self) -> None:
-        """Perform Steam login with stored credentials.
-
-        Assumes browser is already on the /login/ page.
-        """
-        username = cfg.steam_username
-        password = cfg.steam_password
-
+        """Sign in with STEAM_USERNAME and STEAM_PASSWORD on the /login/ page, with the mouse and key by key."""
         logger.debug("Using stored credentials")
-
-        # --- Username ---
-        user_input = await self.page.find('div[data-featuretarget="login"] input[type="text"]', timeout=10)
-        if user_input:
-            await user_input.click()
-            await self.sleep(0.5)
-            await user_input.clear_input()
-            await self.sleep(0.3)
-            await user_input.send_keys(username)
-            await self.sleep(0.5)
-        else:
-            logger.warning("Could not find username input")
-            return
-
-        # --- Password ---
-        pw_input = await self.page.find('input[type="password"]', timeout=5)
-        if pw_input:
-            await pw_input.click()
-            await self.sleep(0.5)
-            await pw_input.clear_input()
-            await self.sleep(0.3)
-            await pw_input.send_keys(password)
-            await self.sleep(0.5)
-        else:
-            logger.warning("Could not find password input")
-            return
+        for selector, value, label in ((LOGIN_USER, cfg.steam_username, "account name"),
+                                       (LOGIN_PASSWORD, cfg.steam_password, "password")):
+            if not await self._fill_field(selector, value, f"Steam: {label}"):
+                logger.warning("Could not fill the %s field on Steam's sign-in page.", label)
+                logger.debug("Steam sign-in page without the %s field: %s", label, await self._page_brief())
+                return
 
         # --- Remember Me (keep session alive across restarts) ---
         try:
@@ -497,11 +490,10 @@ class SteamClaimer(BaseClaimer):
             logger.debug("Remember me could not be read: %s", e)
 
         # --- Submit ---
-        submit = await self.page.find('div[data-featuretarget="login"] button[type="submit"]', timeout=5)
-        if submit:
-            await submit.click()
-            logger.debug("Clicked Sign In, waiting for response...")
-            await self.sleep(3)
+        if not await self._click_like_a_hand(css_finder(LOGIN_SUBMIT), "Steam: Sign in"):
+            logger.debug("No Sign in button to click, pressing Enter in the password field instead.")
+            await self._press_enter()
+        await self.sleep(3)
 
         # --- Steam Guard / 2FA ---
         await self._handle_steam_guard()
@@ -526,7 +518,7 @@ class SteamClaimer(BaseClaimer):
                 (() => {
                     const inputs = document.querySelectorAll('input[type="text"]');
                     for (const inp of inputs) {
-                        if (inp.maxLength <= 6 || inp.closest('[class*="guard"], [class*="twofactor"], [class*="auth"]')) {
+                        if ((inp.maxLength > 0 && inp.maxLength <= 6) || inp.closest('[class*="guard"], [class*="twofactor"], [class*="auth"]')) {
                             return true;
                         }
                     }

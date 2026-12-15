@@ -890,7 +890,7 @@ class PrimeGamingClaimer(BaseClaimer):
             if self._signed_out:
                 left = len(filtered_games) - index
                 logger.error("Prime Gaming signed out mid-run, %d game(s) left for the next run.", left)
-                needs_you(self.store_name, left, "game")
+                needs_you(self.store_name, left, "game", names=[g.get("title", "") for g in filtered_games[index:]])
                 break
 
     async def _claim_single_internal(self, game_info: dict) -> None:

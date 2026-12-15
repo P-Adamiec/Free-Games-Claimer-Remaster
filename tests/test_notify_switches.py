@@ -94,3 +94,76 @@ class TestTheRestOfTheSummary:
         # A failure is one line in the summary, never a second message on top of it.
         for path in (ROOT / "src" / "stores").glob("*.py"):
             assert "cfg.notify_claim_fails" not in path.read_text(encoding="utf-8"), path.name
+
+
+class TestTheSameFailureOnlySoOften:
+    """#111: a region-locked game sent "Unknown: failed" four times a day; NOTIFY_REPEATED_FAILS_HOURS tells it once in that time."""
+
+    FAILED = {"title": "Unknown", "url": "https://store.epicgames.com/p/contractor", "status": "failed"}
+    CLAIMED = {"title": "Zi", "url": "", "status": "claimed"}
+    DAY = None
+
+    def _now(self):
+        from datetime import datetime, timezone
+        return datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
+
+    def test_a_failure_told_within_the_window_is_left_out(self):
+        from datetime import timedelta
+        now, told, window = self._now(), {}, timedelta(hours=24)
+        first = main.drop_told_fails("epic", [self.FAILED, self.CLAIMED], told, now, window)
+        again = main.drop_told_fails("epic", [self.FAILED, self.CLAIMED], told, now + timedelta(hours=6), window)
+        later = main.drop_told_fails("epic", [self.FAILED], told, now + timedelta(hours=25), window)
+        assert first == [self.FAILED, self.CLAIMED] and again == [self.CLAIMED] and later == [self.FAILED]
+
+    def test_a_longer_window_keeps_it_quiet_longer(self):
+        from datetime import timedelta
+        now, told, week = self._now(), {}, timedelta(hours=168)
+        main.drop_told_fails("epic", [self.FAILED], told, now, week)
+        assert main.drop_told_fails("epic", [self.FAILED], told, now + timedelta(days=3), week) == []
+        assert main.drop_told_fails("epic", [self.FAILED], told, now + timedelta(days=8), week) == [self.FAILED]
+
+    def test_two_items_on_one_address_are_told_apart(self):
+        from datetime import timedelta
+        now, told, window = self._now(), {}, timedelta(hours=24)
+        first = {"title": "Sign in to My Nintendo", "url": "https://my.nintendo.com/missions", "status": "failed"}
+        second = dict(first, title="Clear the Prologue.")
+        assert main.drop_told_fails("nintendo", [first, second], told, now, window) == [first, second]
+        assert main.drop_told_fails("nintendo", [first, second], told, now + timedelta(hours=1), window) == []
+
+    def test_another_reason_store_or_game_is_told_at_once(self):
+        from datetime import timedelta
+        now, told, window = self._now(), {}, timedelta(hours=24)
+        main.drop_told_fails("epic", [self.FAILED], told, now, window)
+        other_reason = dict(self.FAILED, status="failed:captcha")
+        # Two games can both read "Unknown"; the address tells them apart.
+        other_game = dict(self.FAILED, url="https://store.epicgames.com/p/other")
+        assert main.drop_told_fails("epic", [other_reason, other_game], told, now, window) == [other_reason, other_game]
+        assert main.drop_told_fails("fab", [self.FAILED], told, now, window) == [self.FAILED]
+
+    def test_the_record_survives_a_restart_and_forgets_what_is_past_the_window(self, tmp_path, monkeypatch):
+        from datetime import timedelta
+        monkeypatch.setattr(main.cfg, "_data_dir", tmp_path)
+        now, window = self._now(), timedelta(hours=72)
+        main.save_told_fails({"epic|A|failed": now.isoformat(), "epic|B|failed": (now - timedelta(hours=80)).isoformat(), "bad": "x"})
+        assert main.load_told_fails(now, window) == {"epic|A|failed": now.isoformat()}
+        (tmp_path / main.TOLD_FAILS_FILE).write_text("not json", encoding="utf-8")
+        assert main.load_told_fails(now, window) == {}
+
+    @pytest.mark.parametrize("status", ["failed:captcha", "failed:blocked", "failed:challenge", "failed:login", "failed:login-required"])
+    def test_a_failure_that_needs_you_is_always_told(self, status):
+        from datetime import timedelta
+        now, told, window = self._now(), {}, timedelta(hours=168)
+        needs_you = dict(self.FAILED, status=status)
+        for hours in (0, 1, 12):
+            assert main.drop_told_fails("epic", [needs_you], told, now + timedelta(hours=hours), window) == [needs_you]
+
+    def test_zero_by_default_tells_every_failure(self):
+        source = Path(main.__file__).read_text(encoding="utf-8")
+        assert "told = load_told_fails(now, window) if cfg.notify_repeated_fails_hours > 0 else None" in source
+        assert main.cfg.notify_repeated_fails_hours == 0
+
+
+def test_failures_are_marked_told_only_after_the_summary_went_out():
+    # A summary that never left (Discord down) must not quiet the same failure for the next hours.
+    source = (Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8")
+    assert source.index("await notify(final_msg)") < source.index("save_told_fails(told)")

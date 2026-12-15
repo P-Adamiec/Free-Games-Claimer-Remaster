@@ -362,7 +362,9 @@ class TestAWaitThatNeverAsks:
                                  "_wait_out_challenge": staticmethod(wait_out),
                                  "_captcha_answer_lengths": staticmethod(answer_lengths)})()
         stub._checkout_asked, stub._checkout_puzzles, stub._checkout_stuck, stub._ends_now = set(), set(), set(), ends
-        stub._checkout_handed = {}
+        stub._checkout_handed, stub._puzzle_streak = {}, False
+        stub._asks_now = EpicGamesClaimer._asks_now.__get__(stub)
+        stub._checkout_solved, stub._came_since_prompt = set(), EpicGamesClaimer._came_since_prompt.__get__(stub)
         stub.answers_read = read
         for title, text in reasons_by_title:
             current.update(title=title, reason=text)
@@ -457,7 +459,8 @@ class TestAWaitThatNeverAsks:
     def test_a_captcha_nobody_answered_is_not_waited_for_again(self, monkeypatch):
         stub = self._Stub([])
         result, sleeps = self._nobody_answered(stub, 180, monkeypatch)
-        assert result == (False, False) and sleeps == [] and stub.shots == [("challenge_epic", True)]
+        # Live 15.12: a picture taken now reached you after the bot had stopped waiting, so none is taken.
+        assert result == (False, False) and sleeps == [] and stub.shots == []
 
     def test_a_check_that_passes_by_itself_is_still_waited_out_after_nobody_answered(self, monkeypatch):
         class Cloudflare(self._Stub):
@@ -525,6 +528,6 @@ class TestAWaitThatNeverAsks:
             with caplog.at_level(logging.WARNING, logger="test"):
                 assert self._wait([], ask=True, stub=stub) == (False, False)
             assert not any("requesting manual solve" in r.getMessage() for r in caplog.records)
-            assert stub.shots == [("challenge_epic", True)]
+            assert stub.shots == []
         finally:
             run_state.reset_run_state()

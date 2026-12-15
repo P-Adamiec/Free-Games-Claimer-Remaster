@@ -26,6 +26,15 @@ rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.tX${DISPLAY_NUM}-lock" "/tmp/.X11-unix
 
 # ── VNC password setup ──
 # If VNC_PASSWORD is set, require a password to connect. Otherwise, no password.
+# The password can also live in a file (a Docker secret) named by VNC_PASSWORD_FILE (#115).
+if [ -z "${VNC_PASSWORD:-}" ] && [ -n "${VNC_PASSWORD_FILE:-}" ]; then
+	# Starting without the password you asked for would leave the browser open to anyone, an empty file included.
+	if ! VNC_PASSWORD="$(cat "$VNC_PASSWORD_FILE" 2>/dev/null)" || [ -z "${VNC_PASSWORD%$'\r'}" ]; then
+		echo "VNC_PASSWORD_FILE points to a file this container cannot read, or an empty one, so noVNC is not started without its password."
+		exit 1
+	fi
+	VNC_PASSWORD="${VNC_PASSWORD%$'\r'}"
+fi
 if [ -z "${VNC_PASSWORD:-}" ]; then
 	pw="-SecurityTypes None"
 	pwt="no password!"

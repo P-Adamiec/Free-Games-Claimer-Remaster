@@ -7,6 +7,7 @@ only the order and the code itself are shared.
 
 import ast
 import asyncio
+import warnings
 from pathlib import Path
 
 import pytest
@@ -73,8 +74,19 @@ class TestAKeyPastedInGroups:
         clock = 1_760_000_000
         monkeypatch.setattr(claimer_module.pyotp.TOTP, "now", lambda self: self.at(clock))
         claimer = BaseClaimer.__new__(BaseClaimer)
-        expected = claimer_module.pyotp.TOTP("JBSWY3DPEHPK3PXP").at(clock)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", claimer_module.pyotp.InsecureSecretWarning)
+            expected = claimer_module.pyotp.TOTP("JBSWY3DPEHPK3PXP").at(clock)
         assert asyncio.run(claimer._fresh_totp(pasted)) == expected
+
+    def test_a_16_letter_key_makes_a_code_without_a_warning(self):
+        """pyotp 2.12.0 to 2.12.2 refused 80-bit keys and later versions warn about them; the store picks the length."""
+        claimer = BaseClaimer.__new__(BaseClaimer)
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.filterwarnings("always", append=True)
+            code = asyncio.run(claimer._fresh_totp("JBSWY3DPEHPK3PXP"))
+        assert code.isdigit() and len(code) == 6
+        assert not [w for w in seen if "OTP secret" in str(w.message)]
 
 
 class TestEveryStoreUsesTheSharedCode:
