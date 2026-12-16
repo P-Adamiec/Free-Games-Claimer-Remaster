@@ -77,8 +77,9 @@ JSON.stringify((() => {
     }
 
     // Epic swaps the whole product page for this sentence when the game is blocked where you are.
-    const heading = (document.querySelector('h1')?.textContent || '').toLowerCase();
-    if (heading.includes('unavailable in your platform or region')) return { text: '', flow: 'region' };
+    // The sentence is not always in an h1, so the whole page text is read; innerText skips hidden scripts.
+    const pageText = (document.body?.innerText || '').toLowerCase();
+    if (pageText.includes('unavailable in your platform or region')) return { text: '', flow: 'region' };
 
     return { text: '', flow: 'unknown' };
 })())
