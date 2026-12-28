@@ -6,7 +6,7 @@ nodriver>=0.50.99,<0.51
 psutil>=7.2.2
 
 # Device fingerprints for AliExpress mobile check-in
-browserforge>=1.2.4
+browserforge>=2.1.0
 
 # Database
 sqlalchemy[asyncio]>=2.1.10,<3
@@ -19,7 +19,7 @@ apprise>=2.4.0,<3
 tenacity>=9.2.1
 
 # Scheduler
-APScheduler>=3.11.3,<4
+APScheduler>=3.11.4,<4
 tzdata>=2026.6
 
 # OTP / 2FA
