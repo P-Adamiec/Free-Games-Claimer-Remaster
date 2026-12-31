@@ -458,12 +458,44 @@ class GOGClaimer(BaseClaimer):
             self.notify_games.append(notify_game)
             await session.commit()
 
-        # GOG automatically subscribes you to their newsletter when you claim a game.
-        # If the user hasn't opted in (GOG_NEWSLETTER=0), unsubscribe automatically.
         if status == "claimed" and not cfg.gog_newsletter:
-            logger.debug("Unsubscribing from newsletter")
-            await self.page.get("https://www.gog.com/en/account/settings/subscriptions")
-            await self.sleep(3)
+            await self._unsubscribe_newsletter()
+
+    async def _unsubscribe_newsletter(self) -> None:
+        """Only change the promo list, never the account-wide marketing preference."""
+        try:
+            verified = await self.page.evaluate(r"""
+                (async () => {
+                    if (location.origin !== 'https://www.gog.com') return false;
+                    const options = {cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000)};
+                    async function readPromo() {
+                        const response = await fetch('/en/account/settings/subscriptions', options);
+                        if (!response.ok) return null;
+                        const match = (await response.text()).match(/gogData\.subscriptionLists\s*=\s*(\[[^\]]*\])/);
+                        if (!match) return null;
+                        const promos = JSON.parse(match[1]).filter(item => item.name === 'promo');
+                        return promos.length === 1 ? promos[0] : null;
+                    }
+                    const promo = await readPromo();
+                    if (!promo || !/^[0-9a-f-]{36}$/i.test(promo.id)) return false;
+                    if (promo.active !== true) return promo.active === false;
+
+                    // A successful POST can still leave the preference enabled.
+                    const saved = await fetch('/account/save_newsletter_subscription/' + promo.id + '/0',
+                                              {...options, method: 'POST'});
+                    if (!saved.ok) return false;
+                    const current = await readPromo();
+                    return current?.id === promo.id && current.active === false;
+                })()
+            """, await_promise=True)
+        except Exception:
+            verified = False
+        if verified is not True:
+            message = ("GOG giveaway claimed, but newsletter opt-out could not be verified. "
+                       "Check Promotions and hot deals at https://www.gog.com/en/account/settings/subscriptions")
+            logger.warning(message)
+            if cfg.notify_errors:
+                await self.notify(message)
 
     async def redeem_pending_codes(self) -> None:
         """Find GOG codes from Prime Gaming that haven't been redeemed yet, and redeem them."""
